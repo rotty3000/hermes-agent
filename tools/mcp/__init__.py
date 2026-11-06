@@ -18,6 +18,9 @@ load the rest. Modules:
 - ``errors``: connection and transport error classification, URL validation.
 - ``sampling`` / ``elicitation_form``: server-initiated sampling and elicitation requests.
 - ``events``: the MCP Events client and webhook delivery.
+- ``resource_subscriptions``: MCP resource subscriptions (``resources/subscribe`` in both protocol eras)
+  delivered through webhook routes.
+- ``subscription_routes``: webhook-route plumbing shared by ``events`` and ``resource_subscriptions``.
 - ``costs``: declared per-tool costs and the per-chat spend tally.
 - ``scope``: connection-ledger keys under a profile multiplexer.
 - ``node_abi``: stdio servers whose native addon was built for another Node.js.

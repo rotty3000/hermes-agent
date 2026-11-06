@@ -102,7 +102,8 @@ docstrings); never grow them.
 Several tools front pluggable backends: terminal environments in `tools/environments/` (local,
 docker, ssh, modal, daytona; `terminal_tool_backends.py`, `tool_backend_helpers.py`),
 browser (`browser/launcher.py` + `browser/session*.py`: lifecycle, cloud, cdp, real_profile, sandbox), MCP
-client (`mcp/`: config, discovery, transport, registration, content, errors), TTS
+client (`mcp/`: config, discovery, transport, registration, content, errors; `events` and `resource_subscriptions`
+share their webhook-route plumbing in `subscription_routes`), TTS
 (`speech/synthesis/providers.py`, `speech/command_provider.py`), skills hub sources (`skills_hub_official.py`
 `OptionalSkillSource`). Adding a backend = a new sibling or provider entry in the existing table,
 never an `elif` on a backend name (root shape rules). Remote-backend file visibility problems are

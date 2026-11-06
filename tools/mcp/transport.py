@@ -19,6 +19,7 @@ from tools.mcp.common import _core
 from tools.mcp.node_abi import node_abi_error
 from tools.mcp import config as _config
 from tools.mcp import events as _events
+from tools.mcp import resource_subscriptions as _resource_subs
 from tools.mcp import lifecycle as _lifecycle
 from tools.mcp import registration as _registration
 
@@ -292,11 +293,13 @@ class MCPServerTransportMixin:
         # Unproven until keepalive/tool-call success (#62212).
         self._session_proven = False
         events_task = _events.start_refresh_task(self)
+        resource_task = _resource_subs.start_subscription_task(self)
         try:
             reason = await self._wait_for_lifecycle_event()
         finally:
-            if events_task is not None:
-                events_task.cancel()
+            for task in (events_task, resource_task):
+                if task is not None:
+                    task.cancel()
         if label and reason == "reconnect":
             logger.info("MCP server '%s': reconnect requested — tearing down %s session", self.name, label)
         return reason

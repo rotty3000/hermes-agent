@@ -24,6 +24,7 @@ from tools.mcp import errors as _errors
 from tools.mcp import events as _events
 from tools.mcp import handlers as _registration
 from tools.mcp import models as _models
+from tools.mcp import resource_subscriptions as _resource_subs
 from tools.mcp import runtime as _lifecycle
 from tools.mcp import transport as _mcp_config
 from tools.mcp import transport as _transport
@@ -255,10 +256,17 @@ class MCPServerTask:
                     logger.info("MCP server '%s': received tools/list_changed notification", self.name)
                     self._schedule_tools_refresh()
                     await asyncio.sleep(0)
+                elif isinstance(payload, globals()['ResourceUpdatedNotification']):
+                    uri = str(getattr(getattr(payload, "params", None), "uri", "") or "")
+                    # 2026-07-28 sessions get the same update from their listen stream (_listen).
+                    if uri and not _resource_subs.is_modern_session(self.session):
+                        _resource_subs.handle_resource_updated(self, uri)
                 elif isinstance(payload, globals()['PromptListChangedNotification']):
-                    logger.debug("MCP server '%s': prompts/list_changed (ignored)", self.name)
+                    # Prompts and resources are listed live by the utility tools (never cached), so
+                    # the next list call already sees the change.
+                    logger.debug("MCP server '%s': prompts/list_changed", self.name)
                 elif isinstance(payload, globals()['ResourceListChangedNotification']):
-                    logger.debug("MCP server '%s': resources/list_changed (ignored)", self.name)
+                    logger.debug("MCP server '%s': resources/list_changed", self.name)
             except Exception:
                 logger.exception("Error in MCP message handler for '%s'", self.name)
 
@@ -1071,11 +1079,13 @@ class MCPServerTask:
         _models._reset_server_error(self.name)
         self._session_proven = False
         events_task = _events.start_refresh_task(self)
+        resource_task = _resource_subs.start_subscription_task(self)
         try:
             reason = await self._wait_for_lifecycle_event()
         finally:
-            if events_task is not None:
-                events_task.cancel()
+            for task in (events_task, resource_task):
+                if task is not None:
+                    task.cancel()
         if reason in ("reconnect", "shutdown"):
             self.session = None
             self._ready.clear()
@@ -1406,7 +1416,7 @@ _MCP_TYPE_EXPORTS = (
     "SamplingCapability", "SamplingToolsCapability", "TextContent", "ToolUseContent",
     "ElicitRequestParams", "ElicitResult",
     "ServerNotification", "ToolListChangedNotification",
-    "PromptListChangedNotification", "ResourceListChangedNotification",
+    "PromptListChangedNotification", "ResourceListChangedNotification", "ResourceUpdatedNotification",
 )
 _MCP_SDK_LAZY_SYMBOLS = frozenset(_MCP_TYPE_EXPORTS)
 

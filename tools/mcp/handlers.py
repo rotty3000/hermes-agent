@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Iterable
 if TYPE_CHECKING:
     from tools.mcp.connection import MCPServerTask
 from tools.mcp import events as _events
+from tools.mcp import resource_subscriptions as _resource_subs
 from tools.mcp import schema as _schema
 from tools.mcp import transport as _transport
 from tools.mcp.schema import _UTILITY_CAPABILITY_ATTRS, _build_utility_schemas, _normalize_name_filter, matches_name_filter
@@ -819,6 +820,21 @@ def _render_read_resource(result, server_name: str) -> dict:
     return {"result": "\n".join(parts)}
 
 
+def _render_resource_template_list(all_templates, server_name: str) -> dict:
+    templates = []
+    for t in all_templates:
+        entry = _pick(t, ("name", "name"), ("description", "description", True))
+        mime = mcp_field(t, "mime_type", "mimeType")
+        if mime:
+            entry["mimeType"] = str(mime)
+        entry = strip_unicode_tags_deep(entry)
+        uri_template = mcp_field(t, "uri_template", "uriTemplate")
+        if uri_template:
+            entry = {"uriTemplate": exact_mcp_identifier(str(uri_template), "resource uri template"), **entry}
+        templates.append(entry)
+    return {"resourceTemplates": templates}
+
+
 def _render_prompt_list(all_prompts, server_name: str) -> dict:
     prompts = []
     for p in all_prompts:
@@ -856,6 +872,10 @@ _make_list_resources_handler = _make_utility_handler(
 _make_read_resource_handler = _make_utility_handler(
     "resources/read", "read_resource",
     lambda session, args, sn: session.read_resource(args["uri"]), _render_read_resource, required="uri")
+_make_list_resource_templates_handler = _make_utility_handler(
+    "resources/templates/list", "list_resource_templates",
+    lambda session, args, sn: _paginate(session.list_resource_templates, "resource_templates", sn),
+    _render_resource_template_list)
 _make_list_prompts_handler = _make_utility_handler(
     "prompts/list", "list_prompts",
     lambda session, args, sn: _paginate(session.list_prompts, "prompts", sn), _render_prompt_list)
@@ -907,7 +927,10 @@ _UTILITY_HANDLER_FACTORIES = {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
     "list_event_types": _events._make_list_event_types_handler, "subscribe_event": _events._make_subscribe_event_handler,
-    "unsubscribe_event": _events._make_unsubscribe_event_handler}
+    "unsubscribe_event": _events._make_unsubscribe_event_handler,
+    "list_resource_templates": _make_list_resource_templates_handler,
+    "subscribe_resource": _resource_subs._make_subscribe_resource_handler,
+    "unsubscribe_resource": _resource_subs._make_unsubscribe_resource_handler}
 
 
 def _normalize_server_trust(value: Any) -> str:
@@ -1095,6 +1118,13 @@ def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: d
         family = _UTILITY_CAPABILITY_ATTRS[handler_key]
         if family == "events":  # opt-in: the SDK drops the server's ``events`` capability
             return None if _events.events_enabled(config) else "events not enabled"
+        if family == "resource_subscriptions":
+            if not _resource_subs.resource_subscriptions_enabled(config):
+                return "resource_subscriptions not enabled"
+            if not enabled["resources"]:
+                return "resources disabled"
+            return None if _resource_subs.server_supports_subscribe(server) else \
+                "server does not advertise 'resources.subscribe'"
         if not enabled[family]:
             return f"{family} disabled"
         if advertised is not None:

@@ -8,6 +8,9 @@ Modules:
 - ``runtime`` / ``policy``: background event loop, process-tree reaping, reconcile, shutdown, trust & retry safety, costs.
 - ``connection`` / ``transport`` / ``handlers``: ``MCPServerTask``, lazy SDK v2 loader, stdio/HTTP/SSE bring-up, OSV check, tool registration & invocation.
 - ``schema`` / ``errors`` / ``elicitation`` / ``events`` / ``auth/``: schema/content codecs, error taxonomy & liveness, form elicitation & sampling, webhooks, OAuth 2.1.
+- ``resource_subscriptions``: MCP resource subscriptions (``resources/subscribe`` in both protocol eras)
+  delivered through webhook routes.
+- ``subscription_routes``: webhook-route plumbing shared by ``events`` and ``resource_subscriptions``.
 """
 
 from __future__ import annotations

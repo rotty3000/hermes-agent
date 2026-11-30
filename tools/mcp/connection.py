@@ -88,6 +88,27 @@ _store = get_runtime_store()
 
 
 _KEEPALIVE_RPC_TIMEOUT = 30.0
+#: How long a session teardown waits for its background tasks to finish cancelling.
+_SESSION_TASK_STOP_S = 5.0
+
+
+async def _stop_session_tasks(*tasks) -> None:
+    """Cancel a session's background tasks and wait (bounded) until they have finished, so what
+    they hold is let go before the next session starts: the resource subscription loop's holder
+    lock, which the next session's loop otherwise finds taken and backs off from (quad I1). A
+    teardown stuck past :data:`_SESSION_TASK_STOP_S` is left to finish on its own rather than hang
+    the reconnect. The tasks' own CancelledError is theirs; a cancel of this caller still raises."""
+    live = [task for task in tasks if task is not None]
+    for task in live:
+        task.cancel()
+    if live:
+        done, pending = await asyncio.wait(live, timeout=_SESSION_TASK_STOP_S)
+        for task in done:  # retrieved, so a crash at teardown is logged once, not "never retrieved"
+            if not task.cancelled() and task.exception() is not None:
+                logger.debug("MCP session teardown: background task failed", exc_info=task.exception())
+        if pending:
+            logger.warning("MCP session teardown: %d background task(s) still stopping after %.0fs",
+                           len(pending), _SESSION_TASK_STOP_S)
 
 
 @dataclass
@@ -1083,9 +1104,7 @@ class MCPServerTask:
         try:
             reason = await self._wait_for_lifecycle_event()
         finally:
-            for task in (events_task, resource_task):
-                if task is not None:
-                    task.cancel()
+            await _stop_session_tasks(events_task, resource_task)
         if reason in ("reconnect", "shutdown"):
             self.session = None
             self._ready.clear()

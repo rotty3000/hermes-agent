@@ -441,6 +441,68 @@ def test_holder_lock_admits_one_holder_at_a_time(home):
         second.release()
 
 
+async def _slow_to_cancel():
+    """A task whose teardown takes a moment, as a 2026 listen stream closing over a dying session does."""
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        await asyncio.sleep(0.3)  # health: allow HX013 -- a teardown that takes time IS the behaviour under test
+        raise
+
+
+def test_a_reconnect_takes_the_lock_back_at_once(home, monkeypatch):
+    """Two session lifetimes on one server in one process (a reconnect): the new session's loop
+    holds the lock as soon as it starts, not one _LEADER_RETRY_S later."""
+    from tools.mcp.connection import MCPServerTask
+    monkeypatch.setattr(subs, "_LEADER_RETRY_S", 30.0)
+
+    async def reconcile(server, state):
+        if not state.flushing:
+            state.flushing["x"] = asyncio.create_task(_slow_to_cancel())
+    monkeypatch.setattr(subs, "_reconcile", reconcile)
+    lifetimes: list[bool] = []
+    seen: list = []  # each lifetime's state: the next lifetime must hold the lock in a new one
+
+    class Server(MCPServerTask):
+        name = "mock"
+        _config = {"resource_subscriptions": True}
+        _resource_subscription_state = None
+
+        def __init__(self):
+            self._ready = asyncio.Event()
+            self._reconnect_event = asyncio.Event()
+
+        async def _negotiate_session(self, session, connect_timeout):
+            return SimpleNamespace(capabilities=SimpleNamespace(resources=SimpleNamespace(subscribe=True)))
+
+        async def _discover_tools(self):
+            return None
+
+        async def _wait_for_lifecycle_event(self):
+            def held():
+                state = subs._state(self)
+                return state is not None and state not in seen and state.lock.held
+            try:
+                seen.append(await async_wait_until(lambda: held() and subs._state(self), timeout=3))
+                lifetimes.append(True)
+            except Exception:
+                lifetimes.append(False)
+            return "reconnect"
+
+    async def scenario():
+        server = Server()
+        for _ in range(2):
+            await server._serve_session(MagicMock(protocol_version="2025-11-25"), 5)
+        probe = subs._HolderLock("mock")
+        try:
+            assert probe.try_acquire()  # and the last lifetime let it go on the way out
+        finally:
+            probe.release()
+
+    asyncio.run(scenario())
+    assert lifetimes == [True, True]
+
+
 def test_an_unwritable_home_reads_as_not_acquired(home, monkeypatch):
     def refuse(*args, **kwargs):
         raise PermissionError("read-only home")

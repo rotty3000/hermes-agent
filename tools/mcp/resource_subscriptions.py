@@ -396,7 +396,8 @@ async def run_subscription_loop(server) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         state.lock.release()
-        server._resource_subscription_state = None
+        if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
+            server._resource_subscription_state = None
         _wakers.unregister(server.name, waker)
 
 

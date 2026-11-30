@@ -52,7 +52,7 @@ import urllib.error
 import urllib.request
 import uuid
 import warnings
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import hermes_constants
 from hermes_cli import webhook as _webhook
@@ -333,10 +333,14 @@ class _SessionState:
         self.seen: dict[str, str] = {}
         self.seen_write = asyncio.Lock()
         self.catch_up: set[str] = set()
-        # 2026-07-28 sessions: the open listen stream, the URIs it was opened for, and the URIs the
+        # 2026-07-28 sessions: the newest listen stream, the URIs it was opened for, and the URIs the
         # server refused on the last stream.
         self.listen_task: Optional[asyncio.Task] = None
         self.listening_for: Optional[frozenset[str]] = None
+        # Every listen stream task not yet ended, oldest first: the URI set it was opened for once the
+        # server acknowledged it, None while it is still opening. The state owns them all, so none is
+        # left running with no one to end it (quad F1).
+        self.streams: dict[asyncio.Task, Optional[frozenset[str]]] = {}
         self.refused: set[str] = set()
         # URIs a listen request was rejected for by name (InvalidParams), left out of the next open;
         # and the backoff for a set that keeps failing to open.
@@ -392,44 +396,71 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     acknowledged, and keeps delivering if the new one fails to open, so a change never opens a gap
     (overlapping updates coalesce in ``changed``). A set that keeps failing to open is retried with
     a growing backoff; URIs the server rejected by name are left out of the next open (and reported
-    refused) until their route goes away."""
+    refused) until their route goes away.
+
+    Streams can overlap (the set changes again while the last change's stream is still opening): the
+    newest one answers for every older one still open, ending them all once it is acknowledged. If
+    it fails before that, the newest acknowledged stream stays in charge and the others end."""
     alive = state.listen_task is not None and not state.listen_task.done()
     if alive and state.listening_for == desired:
         return
-    previous = state.listen_task if alive else None
     state.rejected &= desired
     opening = desired - state.rejected
     if not opening:
         state.listen_task, state.listening_for, state.subscribed = None, desired if desired else None, set()
         state.refused = set(state.rejected)
-        if previous is not None:
-            previous.cancel()
-            await asyncio.gather(previous, return_exceptions=True)
+        await _end_streams(list(state.streams))
         return
     if desired == state.listen_failed_for and time.monotonic() < state.listen_retry_at:
         return  # backing off; whatever stream is open keeps delivering meanwhile
-    previous_for = state.listening_for if alive else None
     state.listening_for = desired
-    state.listen_task = asyncio.create_task(_listen(server, state, desired, opening, previous, previous_for))
+    task = asyncio.create_task(_listen(server, state, desired, opening))
+    state.streams[task] = None
+    task.add_done_callback(lambda t: state.streams.pop(t, None))
+    state.listen_task = task
 
 
-async def _listen(server, state: _SessionState, desired: frozenset[str], uris: frozenset[str],
-                  previous: Optional[asyncio.Task], previous_for: Optional[frozenset[str]]) -> None:
-    """One stream for *uris* (*desired* minus the URIs the server rejected), replacing *previous*
-    (open for *previous_for*) once acknowledged, not before."""
+async def _end_streams(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _older_streams(state: _SessionState, me: asyncio.Task) -> list[asyncio.Task]:
+    """The stream tasks opened before *me* that have not ended, oldest first."""
+    older = []
+    for task in state.streams:
+        if task is me:
+            break
+        if not task.done():
+            older.append(task)
+    return older
+
+
+def _newest_acknowledged(state: _SessionState, tasks: list[asyncio.Task]) -> Optional[asyncio.Task]:
+    return next((t for t in reversed(tasks) if state.streams.get(t) is not None), None)
+
+
+async def _listen(server, state: _SessionState, desired: frozenset[str], uris: frozenset[str]) -> None:
+    """One stream for *uris* (*desired* minus the URIs the server rejected), replacing every older
+    stream once acknowledged, not before."""
     ResourceUpdated, SubscriptionLost, listen = (
         _subscription_sdk("ResourceUpdated"), _subscription_sdk("SubscriptionLost"), _subscription_sdk("listen"))
     listen_errors = (TimeoutError, RuntimeError) + tuple(t for t in (mcp_error_type(),) if t is not None)
+    me = cast(asyncio.Task, asyncio.current_task())  # always set: this runs as a task
     acknowledged = False
     try:
         async with listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
             acknowledged = True
             honored: set[str] = set(subscription.honored.resource_subscriptions or ())
-            if previous is not None:
-                previous.cancel()
-                await asyncio.gather(previous, return_exceptions=True)
+            older = _older_streams(state, me)
+            # The stream delivering until now. With none (it ended meanwhile, or there never was one)
+            # every honored URI had a gap, so every one is (re)established (quad F2).
+            in_charge = _newest_acknowledged(state, older)
+            state.streams[me] = desired
+            await _end_streams(older)
             # What the replaced stream already carried never stopped; the rest is (re)established.
-            established = honored - state.subscribed
+            established = honored if in_charge is None else honored - state.subscribed
             state.subscribed, state.refused = honored, set(desired - honored)
             _catch_up(server, state, sorted(established))
             state.listen_failures, state.listen_failed_for = 0, None
@@ -441,10 +472,6 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
                 if isinstance(event, ResourceUpdated):
                     handle_resource_updated(server, event.uri)
         logger.info("MCP server '%s': the server closed the resource listen stream", server.name)
-    except asyncio.CancelledError:
-        if previous is not None and not previous.done():
-            previous.cancel()  # replaced or torn down before it took over: the one it was to replace goes too
-        raise
     except SubscriptionLost as exc:
         logger.warning("MCP server '%s': resource listen stream lost (%s); re-opening", server.name, exc)
     except listen_errors as exc:  # listen()'s documented failures
@@ -453,18 +480,22 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             logger.warning("MCP server '%s': subscriptions/listen did not honor %s (%s)", server.name,
                            sorted(named), exc)
             # Not a failure of the set: the next pass opens the rest at once.
-            _keep_previous(state, previous, previous_for)
+            await _fall_back(state, me)
             return
         logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name, exc)
     except Exception:  # anything else: the next pass re-opens the stream, so log it and end here
         logger.warning("MCP server '%s': resource listen stream failed", server.name, exc_info=True)
     if not acknowledged:
         _back_off(server, state, desired)
-        _keep_previous(state, previous, previous_for)
+        await _fall_back(state, me)
         return
-    # Ended without being replaced: forget it, so the next pass (after its normal wait) re-opens it.
-    if state.listen_task is asyncio.current_task():
-        state.listen_task, state.listening_for, state.subscribed = None, None, set()
+    # Ended without being replaced (a replacement acknowledged first would have cancelled it), so
+    # nothing delivers its URIs now: forget it. The next pass (after its normal wait) re-opens it, or
+    # a replacement still opening catches every URI up once acknowledged.
+    state.streams.pop(me, None)
+    state.subscribed = set()
+    if state.listen_task is me:
+        state.listen_task, state.listening_for = None, None
 
 
 def _rejected_uris(exc: BaseException, uris: frozenset[str]) -> set[str]:
@@ -488,15 +519,19 @@ def _rejected_uris(exc: BaseException, uris: frozenset[str]) -> set[str]:
     return {uri for uri in uris if uri in named or uri in words}
 
 
-def _keep_previous(state: _SessionState, previous: Optional[asyncio.Task],
-                   previous_for: Optional[frozenset[str]]) -> None:
-    """A stream that failed before it was acknowledged: the one it was to replace stays in charge."""
-    if state.listen_task is not asyncio.current_task():
-        return  # replaced meanwhile; the replacement owns *previous* now
-    if previous is not None and not previous.done():
-        state.listen_task, state.listening_for = previous, previous_for
+async def _fall_back(state: _SessionState, me: asyncio.Task) -> None:
+    """A stream that failed before it was acknowledged: the newest acknowledged older stream stays in
+    charge and every other older one ends (quad F1)."""
+    state.streams.pop(me, None)
+    if state.listen_task is not me:
+        return  # a newer stream is opening; it answers for every older one now
+    older = _older_streams(state, me)
+    in_charge = _newest_acknowledged(state, older)
+    if in_charge is not None:
+        state.listen_task, state.listening_for = in_charge, state.streams[in_charge]
     else:
         state.listen_task, state.listening_for, state.subscribed = None, None, set()
+    await _end_streams([t for t in older if t is not in_charge])
 
 
 def _back_off(server, state: _SessionState, desired: frozenset[str]) -> None:
@@ -530,10 +565,7 @@ async def run_subscription_loop(server) -> None:
                 delay = _LEADER_RETRY_S
             await waker.sleep(delay)
     finally:
-        tasks = [t for t in (*state.flushing.values(), state.listen_task) if t is not None]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _end_streams([*state.flushing.values(), *state.streams])
         state.lock.release()
         if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
             server._resource_subscription_state = None

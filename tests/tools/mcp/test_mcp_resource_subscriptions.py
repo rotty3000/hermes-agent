@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from mcp.client.subscriptions import SubscriptionLost
 from mcp.shared.exceptions import MCPError
 from tests.waiting import async_wait_until
 from tools.mcp import handlers
@@ -698,25 +699,36 @@ def test_the_loopback_post_ignores_proxy_settings(monkeypatch):
 
 class FakeListen:
     """Stands in for ``mcp.client.subscriptions.listen``: each open answers from ``outcomes`` in
-    turn ("ok" acknowledges every URI; an exception fails the open before acknowledgement)."""
+    turn ("ok" acknowledges every URI; an exception fails the open before acknowledgement; a
+    future holds the answer back until the test resolves it with one of those)."""
 
     def __init__(self, *outcomes):
         self.outcomes, self.opened, self.open_now = list(outcomes), [], set()
+        self.streams: dict[frozenset, _FakeStream] = {}  # the last stream opened per URI set
 
     def __call__(self, session, *, resource_subscriptions):
-        return _FakeStream(self, frozenset(resource_subscriptions))
+        stream = _FakeStream(self, frozenset(resource_subscriptions))
+        self.streams[stream.uris] = stream
+        return stream
 
 
 class _FakeStream:
-    """One ``listen`` stream: acknowledged on entry, then never delivers an event."""
+    """One ``listen`` stream: acknowledged on entry, then never delivers an event unless
+    :meth:`lose` ends it the way a dropped connection does."""
 
     def __init__(self, fake: FakeListen, uris: frozenset):
         self.fake, self.uris = fake, uris
         self.honored = SimpleNamespace(resource_subscriptions=sorted(uris))
+        self.lost = asyncio.Event()
+
+    def lose(self):
+        self.lost.set()
 
     async def __aenter__(self):
         self.fake.opened.append(self.uris)
         outcome = self.fake.outcomes.pop(0) if self.fake.outcomes else "ok"
+        if isinstance(outcome, asyncio.Future):
+            outcome = await outcome
         if isinstance(outcome, BaseException):
             raise outcome
         self.fake.open_now.add(self.uris)
@@ -729,7 +741,8 @@ class _FakeStream:
         return self
 
     async def __anext__(self):
-        await asyncio.Event().wait()
+        await self.lost.wait()
+        raise SubscriptionLost("the connection dropped")
 
 
 @pytest.fixture
@@ -874,6 +887,103 @@ def test_a_transient_listen_failure_keeps_the_route(home, fake_listen):
 
     asyncio.run(scenario())
     assert subs._route_name("mock", A) in routes(home)
+
+
+def _streams_alive() -> list[asyncio.Task]:
+    """Every listen stream task still running, whoever tracks it (or no one does)."""
+    return [t for t in asyncio.all_tasks() if not t.done() and t.get_coro().__name__ == "_listen"]
+
+
+@asynccontextmanager
+async def holding_loop(server):
+    """The real subscription loop holding the lock, with its passes stubbed out, so the test drives
+    the listen streams itself and the loop's own teardown is what ends them."""
+    task = asyncio.create_task(subs.run_subscription_loop(server))
+    try:
+        state = await async_wait_until(lambda: (s := subs._state(server)) is not None and s.lock.held and s,
+                                       timeout=5)
+        yield state
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("c_outcome", ["ack", "fail"])
+def test_overlapping_replacements_leave_one_stream_whichever_fails(home, fake_listen, monkeypatch, c_outcome):
+    """A acked; B opens to replace it; C opens to replace B before B is acked; B fails before its
+    ack. Whatever C then does, exactly one stream is left running (C if it is acked, else A), and
+    the session's teardown ends it (quad F1)."""
+    async def no_pass(server, state):
+        return None
+    monkeypatch.setattr(subs, "_reconcile", no_pass)
+    C = "mock://docs/c"
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        b_answer, c_answer = loop.create_future(), loop.create_future()
+        fake = fake_listen("ok", b_answer, c_answer)
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        server.session.protocol_version = "2026-07-28"
+        async with holding_loop(server) as state:
+            state.modern = True
+            await subs._reconcile_listen(server, state, frozenset({A}))
+            await async_wait_until(lambda: state.subscribed == {A}, timeout=5)
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: len(fake.opened) == 2, timeout=5)
+            await subs._reconcile_listen(server, state, frozenset({A, B, C}))
+            await async_wait_until(lambda: len(fake.opened) == 3, timeout=5)
+            b_answer.set_result(MCPError(-32603, "boom"))
+            await async_wait_until(lambda: len(_streams_alive()) == 2, timeout=5)  # A and C
+            if c_outcome == "ack":
+                c_answer.set_result("ok")
+                await async_wait_until(lambda: state.subscribed == {A, B, C}, timeout=5)
+                await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+                assert fake.open_now == {frozenset({A, B, C})}
+            else:
+                c_answer.set_result(MCPError(-32603, "boom"))
+                await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+                assert fake.open_now == {frozenset({A})}
+                assert state.listening_for == frozenset({A}) and state.subscribed == {A}
+            alive, = _streams_alive()
+            assert state.listen_task is alive
+        assert _streams_alive() == [] and fake.open_now == set()
+
+    asyncio.run(scenario())
+
+
+def test_a_replacement_acked_after_the_old_stream_was_lost_catches_up_every_uri(home, posted, fake_listen):
+    """A ends (SubscriptionLost) while B is opening to replace it: when B is acked, A's URIs had a
+    gap too, so every honored URI is caught up, not only the added one (quad F2)."""
+    store_route("mock", A)
+    store_route("mock", B)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        b_answer = loop.create_future()
+        fake = fake_listen("ok", b_answer)
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await subs._reconcile_listen(server, state, frozenset({A}))
+            await async_wait_until(lambda: state.subscribed == {A}, timeout=5)
+            await _settled(state)
+            reads = len(server.session.reads)
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: len(fake.opened) == 2, timeout=5)
+            first = fake.streams[frozenset({A})]
+            first.lose()
+            await async_wait_until(lambda: frozenset({A}) not in fake.open_now, timeout=5)
+            b_answer.set_result("ok")
+            await async_wait_until(lambda: state.subscribed == {A, B}, timeout=5)
+            await _settled(state)
+            assert sorted(server.session.reads[reads:]) == [A, B]
+        finally:
+            for task in _streams_alive():
+                task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
 
 
 # ---- catch-up after a (re)subscribe ----

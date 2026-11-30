@@ -248,6 +248,15 @@ class TestRemove:
         assert "keep" in subs
         assert "drop" not in subs
 
+@pytest.mark.parametrize("profile,path", [(None, "/webhooks/r"), ("default", "/webhooks/r"),
+                                          ("work", "/p/work/webhooks/r")])
+def test_route_url_takes_a_base_override(profile, path):
+    from hermes_cli.webhook import _route_url
+    route = {} if profile is None else {"profile": profile}
+    assert _route_url("r", route, base="https://hooks.example") == "https://hooks.example" + path
+    assert _route_url("r", route) == _get_webhook_base_url() + path
+
+
 class TestCompareAndSwap:
     """``_replace_subscription`` and ``_remove_subscription``: a change based on a stale read conflicts."""
 

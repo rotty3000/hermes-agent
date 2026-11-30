@@ -172,10 +172,12 @@ def _get_webhook_base_url() -> str:
     return f"http://{display_host}:{wh.get('port', 8644)}"
 
 
-def _route_url(name: str, route: dict) -> str:
+def _route_url(name: str, route: dict, base: str | None = None) -> str:
+    """The URL the gateway serves route *name* at: ``/p/<profile>`` for a non-default profile.
+    *base* (an origin, no trailing slash) replaces the local listener's, e.g. a public HTTPS one."""
     profile = route.get("profile", "default")
     prefix = f"/p/{profile}" if profile != "default" else ""
-    return f"{_get_webhook_base_url()}{prefix}/webhooks/{name}"
+    return f"{_get_webhook_base_url() if base is None else base}{prefix}/webhooks/{name}"
 
 
 def _setup_hint() -> str:

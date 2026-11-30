@@ -134,3 +134,29 @@ class TestHandlers:
         monkeypatch.setattr(manager, "_get_connected_server_for_call", lambda name: None)
         result = json.loads(handlers._make_unsubscribe_event_handler("ambush", 30)({"name": "x"}))
         assert result["error"] == "MCP server 'ambush' is not connected"
+
+
+class TestCallbackUrl:
+    """The callback URL a server POSTs to is the route's own URL on the public origin, profile
+    prefix included (quad D9)."""
+
+    BASE = "https://hooks.example"
+
+    @pytest.mark.parametrize("profile,path", [("default", "/webhooks/r1"), ("work", "/p/work/webhooks/r1")])
+    def test_subscribe_names_the_routes_url(self, profile, path):
+        route = {"secret": "whsec_x", "profile": profile, "mcp_event": {"name": "e", "arguments": {}}}
+        params = events._subscribe_params("r1", route, self.BASE, {})
+        assert params["delivery"]["url"] == self.BASE + path
+
+    def test_unsubscribe_without_a_stored_url_names_the_routes_url(self, home, monkeypatch):
+        monkeypatch.setattr(events, "_callback_base", lambda: self.BASE)
+        route_name = events._route_name("ambush", "e", {})
+        route = {"secret": "whsec_x", "prompt": "x", "profile": "work",
+                 "mcp_event": {"server": "ambush", "name": "e", "arguments": {}}}
+        from hermes_cli.webhook import _mutate_subscriptions
+        _mutate_subscriptions(lambda s: s.update({route_name: route}))
+        session = FakeSession({})
+        assert asyncio.run(events._unsubscribe_event(session, {"name": "e"}, "ambush")) == {
+            "unsubscribed": {"name": "e", "arguments": {}}}
+        (request,) = session.sent
+        assert request["params"]["delivery"]["url"] == f"{self.BASE}/p/work/webhooks/{route_name}"

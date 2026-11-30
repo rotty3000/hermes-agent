@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 from typing import Any, Optional
 
+from hermes_cli import webhook as _webhook
 from tools.mcp import subscription_routes as _routes
 from tools.mcp.errors import mcp_error_dict
 from tools.mcp.models import _parse_boolish
@@ -52,8 +53,9 @@ def _callback_base() -> Optional[str]:
     return url if url.startswith("https://") else None
 
 
-def _callback_url(url_base: str, route_name: str) -> str:
-    return f"{url_base}/webhooks/{route_name}"
+def _callback_url(url_base: str, route_name: str, route: dict) -> str:
+    """The route's URL on the public origin *url_base* (``/p/<profile>`` included)."""
+    return _webhook._route_url(route_name, route, base=url_base)
 
 
 def _event_prompt(server_name: str, name: str, instructions: str) -> str:
@@ -72,7 +74,7 @@ async def _send(session, method: str, params: dict) -> dict:
 def _subscribe_params(route_name: str, route: dict, url_base: str, state: dict) -> dict:
     event = route["mcp_event"]
     params = {"name": event["name"], "arguments": event["arguments"],
-              "delivery": {"mode": "webhook", "url": _callback_url(url_base, route_name), "secret": route["secret"]},
+              "delivery": {"mode": "webhook", "url": _callback_url(url_base, route_name, route), "secret": route["secret"]},
               "ttlMs": event.get("ttl_ms", _DEFAULT_TTL_MS)}
     if state.get("cursor"):
         params["cursor"] = state["cursor"]
@@ -332,7 +334,7 @@ async def _unsubscribe_event(session, args: dict, server_name: str) -> dict:
     if route is None:
         return {"error": f"No subscription to '{args['name']}' with these arguments on '{server_name}'"}
     state = (await asyncio.to_thread(_load_state)).get(route_name, {})
-    url = state.get("url") or _callback_url(_callback_base() or "", route_name)
+    url = state.get("url") or _callback_url(_callback_base() or "", route_name, route)
     try:
         await _send(session, "events/unsubscribe",
                     {"name": args["name"], "arguments": arguments, "delivery": {"url": url}})

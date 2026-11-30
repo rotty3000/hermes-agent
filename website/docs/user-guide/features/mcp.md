@@ -1053,7 +1053,11 @@ can't read the resource again or call the server's tools; what the prompt carrie
 Hermes speaks both protocol eras. On a 2025-era connection (the `initialize` handshake) it sends
 `resources/subscribe` for each URI and acts on `notifications/resources/updated` for that exact URI.
 The 2026-07-28 revision removed those methods; there Hermes opens one `subscriptions/listen` stream
-naming every URI, and re-opens it when the set changes or the stream drops. That revision lets a
+naming every URI, and re-opens it when the set changes or the stream drops. A new stream replaces
+the old one only once the server acknowledges it; if it fails to open, the old one keeps delivering,
+and a set of URIs that keeps failing is retried after a wait that doubles each time, up to 5 minutes
+(a changed set is tried at once). A URI the server rejects by name is left out of the stream and
+reported as refused. That revision lets a
 server report updates for sub-resources of a subscribed URI. When you subscribe on such a connection,
 the approval says the subscription covers the resources under the URI too, and their updates are
 delivered; updates that arrive together are combined into one run that lists the changed URIs. A

@@ -72,6 +72,11 @@ _LEADER_RETRY_S = 15.0
 _ROUTE_POLL_S = 10.0
 # How long subscribe_resource waits for a 2026-07-28 listen stream to confirm a new URI.
 _LISTEN_CONFIRM_S = 10.0
+# A listen stream that keeps failing to open for the same set of URIs is retried after this, doubling
+# per failure up to the cap.
+_LISTEN_BACKOFF_S = 2.0
+_LISTEN_BACKOFF_MAX_S = 300.0
+_INVALID_PARAMS = -32602  # JSON-RPC
 _POST_TIMEOUT_S = 10.0
 _POST_ATTEMPTS = 3
 # After the listener refuses a connection, skip forwarding for this long instead of retrying per update.
@@ -305,6 +310,12 @@ class _SessionState:
         self.listen_task: Optional[asyncio.Task] = None
         self.listening_for: Optional[frozenset[str]] = None
         self.refused: set[str] = set()
+        # URIs a listen request was rejected for by name (InvalidParams), left out of the next open;
+        # and the backoff for a set that keeps failing to open.
+        self.rejected: set[str] = set()
+        self.listen_failed_for: Optional[frozenset[str]] = None
+        self.listen_failures = 0
+        self.listen_retry_at = 0.0
 
 
 def _state(server) -> Optional[_SessionState]:
@@ -346,31 +357,46 @@ async def _reconcile(server, state: _SessionState) -> None:
 async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str]) -> None:
     """2026-07-28: one ``subscriptions/listen`` stream carries every URI and its filter can't be edited,
     so a changed set opens a new stream. The old one keeps delivering until the new one is
-    acknowledged, so a change never opens a gap (overlapping updates coalesce in ``changed``)."""
+    acknowledged, and keeps delivering if the new one fails to open, so a change never opens a gap
+    (overlapping updates coalesce in ``changed``). A set that keeps failing to open is retried with
+    a growing backoff; URIs the server rejected by name are left out of the next open (and reported
+    refused) until their route goes away."""
     alive = state.listen_task is not None and not state.listen_task.done()
     if alive and state.listening_for == desired:
         return
     previous = state.listen_task if alive else None
-    if not desired:
-        state.listen_task, state.listening_for, state.subscribed, state.refused = None, None, set(), set()
+    state.rejected &= desired
+    opening = desired - state.rejected
+    if not opening:
+        state.listen_task, state.listening_for, state.subscribed = None, desired if desired else None, set()
+        state.refused = set(state.rejected)
         if previous is not None:
             previous.cancel()
             await asyncio.gather(previous, return_exceptions=True)
         return
+    if desired == state.listen_failed_for and time.monotonic() < state.listen_retry_at:
+        return  # backing off; whatever stream is open keeps delivering meanwhile
+    previous_for = state.listening_for if alive else None
     state.listening_for = desired
-    state.listen_task = asyncio.create_task(_listen(server, state, desired, previous))
+    state.listen_task = asyncio.create_task(_listen(server, state, desired, opening, previous, previous_for))
 
 
-async def _listen(server, state: _SessionState, uris: frozenset[str], previous: Optional[asyncio.Task]) -> None:
+async def _listen(server, state: _SessionState, desired: frozenset[str], uris: frozenset[str],
+                  previous: Optional[asyncio.Task], previous_for: Optional[frozenset[str]]) -> None:
+    """One stream for *uris* (*desired* minus the URIs the server rejected), replacing *previous*
+    (open for *previous_for*) once acknowledged, not before."""
     from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost, listen  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
     from mcp.shared.exceptions import MCPError  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
+    acknowledged = False
     try:
         async with listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
+            acknowledged = True
             honored: set[str] = set(subscription.honored.resource_subscriptions or ())
             if previous is not None:
                 previous.cancel()
                 await asyncio.gather(previous, return_exceptions=True)
-            state.subscribed, state.refused = honored, set(uris - honored)
+            state.subscribed, state.refused = honored, set(desired - honored)
+            state.listen_failures, state.listen_failed_for = 0, None
             logger.info("MCP server '%s': listening for updates to %d resource(s)", server.name, len(honored))
             if state.refused:
                 logger.warning("MCP server '%s': subscriptions/listen did not honor %s", server.name,
@@ -380,19 +406,71 @@ async def _listen(server, state: _SessionState, uris: frozenset[str], previous: 
                     handle_resource_updated(server, event.uri)
         logger.info("MCP server '%s': the server closed the resource listen stream", server.name)
     except asyncio.CancelledError:
+        if previous is not None and not previous.done():
+            previous.cancel()  # replaced or torn down before it took over: the one it was to replace goes too
         raise
     except SubscriptionLost as exc:
         logger.warning("MCP server '%s': resource listen stream lost (%s); re-opening", server.name, exc)
     except (MCPError, TimeoutError, RuntimeError) as exc:  # listen()'s documented failures
+        if not acknowledged and (named := _rejected_uris(exc, uris)):
+            state.rejected |= named
+            logger.warning("MCP server '%s': subscriptions/listen did not honor %s (%s)", server.name,
+                           sorted(named), exc)
+            # Not a failure of the set: the next pass opens the rest at once.
+            _keep_previous(state, previous, previous_for)
+            return
         logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name, exc)
     except Exception:  # anything else: the next pass re-opens the stream, so log it and end here
         logger.warning("MCP server '%s': resource listen stream failed", server.name, exc_info=True)
-    finally:
-        if previous is not None and not previous.done():
-            previous.cancel()
+    if not acknowledged:
+        _back_off(server, state, desired)
+        _keep_previous(state, previous, previous_for)
+        return
     # Ended without being replaced: forget it, so the next pass (after its normal wait) re-opens it.
     if state.listen_task is asyncio.current_task():
         state.listen_task, state.listening_for, state.subscribed = None, None, set()
+
+
+def _rejected_uris(exc: BaseException, uris: frozenset[str]) -> set[str]:
+    """The URIs an InvalidParams rejection of a listen request names: a string anywhere in its
+    ``data``, or a whole word of its message (so naming ``x://a/b`` does not reject ``x://a``)."""
+    if getattr(exc, "code", None) != _INVALID_PARAMS:
+        return set()
+    named: set[str] = set()
+
+    def collect(value) -> None:
+        if isinstance(value, str):
+            named.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                collect(item)
+    collect(getattr(exc, "data", None))
+    words = {word.strip("'\"`()<>[]{},;:.") for word in str(getattr(exc, "message", "") or "").split()}
+    return {uri for uri in uris if uri in named or uri in words}
+
+
+def _keep_previous(state: _SessionState, previous: Optional[asyncio.Task],
+                   previous_for: Optional[frozenset[str]]) -> None:
+    """A stream that failed before it was acknowledged: the one it was to replace stays in charge."""
+    if state.listen_task is not asyncio.current_task():
+        return  # replaced meanwhile; the replacement owns *previous* now
+    if previous is not None and not previous.done():
+        state.listen_task, state.listening_for = previous, previous_for
+    else:
+        state.listen_task, state.listening_for, state.subscribed = None, None, set()
+
+
+def _back_off(server, state: _SessionState, desired: frozenset[str]) -> None:
+    if state.listen_failed_for != desired:
+        state.listen_failed_for, state.listen_failures = desired, 0
+    state.listen_failures += 1
+    delay = min(_LISTEN_BACKOFF_MAX_S, _LISTEN_BACKOFF_S * 2 ** (state.listen_failures - 1))
+    state.listen_retry_at = time.monotonic() + delay
+    logger.info("MCP server '%s': resource listen stream failed to open %d time(s) in a row; next try in %.0fs",
+                server.name, state.listen_failures, delay)
 
 
 async def run_subscription_loop(server) -> None:

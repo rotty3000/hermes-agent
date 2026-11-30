@@ -687,6 +687,188 @@ def test_the_loopback_post_ignores_proxy_settings(monkeypatch):
     assert proxy.requests == [] and len(listener.requests) == 1
 
 
+# ---- 2026-07-28 listen streams: replacement, failure, backoff ----
+
+class FakeListen:
+    """Stands in for ``mcp.client.subscriptions.listen``: each open answers from ``outcomes`` in
+    turn ("ok" acknowledges every URI; an exception fails the open before acknowledgement)."""
+
+    def __init__(self, *outcomes):
+        self.outcomes, self.opened, self.open_now = list(outcomes), [], set()
+
+    def __call__(self, session, *, resource_subscriptions):
+        return _FakeStream(self, frozenset(resource_subscriptions))
+
+
+class _FakeStream:
+    """One ``listen`` stream: acknowledged on entry, then never delivers an event."""
+
+    def __init__(self, fake: FakeListen, uris: frozenset):
+        self.fake, self.uris = fake, uris
+        self.honored = SimpleNamespace(resource_subscriptions=sorted(uris))
+
+    async def __aenter__(self):
+        self.fake.opened.append(self.uris)
+        outcome = self.fake.outcomes.pop(0) if self.fake.outcomes else "ok"
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.fake.open_now.add(self.uris)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.fake.open_now.discard(self.uris)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
+@pytest.fixture
+def fake_listen(monkeypatch):
+    def install(*outcomes):
+        import mcp.client.subscriptions
+        fake = FakeListen(*outcomes)
+        monkeypatch.setattr(mcp.client.subscriptions, "listen", fake)
+        return fake
+    return install
+
+
+A, B = "mock://docs/a", "mock://docs/b"
+
+
+async def _open(server, state, desired):
+    await subs._reconcile_listen(server, state, frozenset(desired))
+    task = state.listen_task
+    await async_wait_until(lambda: task is None or task.done() or state.subscribed, timeout=5)
+    for _ in range(5):  # let a failed open's bookkeeping run
+        await asyncio.sleep(0)
+    return task
+
+
+def test_a_replacement_stream_that_fails_keeps_the_previous_one(home, fake_listen):
+    fake = fake_listen("ok", MCPError(-32603, "boom"))
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            first = await _open(server, state, {A})
+            assert state.subscribed == {A}
+            failed = await _open(server, state, {A, B})
+            await async_wait_until(failed.done, timeout=5)
+            assert not first.done()  # still delivering A's updates
+            assert state.listen_task is first and state.listening_for == frozenset({A})
+            assert state.subscribed == {A} and fake.open_now == {frozenset({A})}
+        finally:
+            for task in (state.listen_task,):
+                if task is not None:
+                    task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_a_set_that_keeps_failing_to_open_backs_off(home, fake_listen):
+    fake = fake_listen(*[MCPError(-32603, "boom")] * 20)
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            delays = []
+            for _ in range(12):
+                await _open(server, state, {A})
+                delays.append(round(state.listen_retry_at - time.monotonic()))
+                opened = len(fake.opened)
+                await _open(server, state, {A})  # a pass inside the backoff does not re-open
+                assert len(fake.opened) == opened
+                state.listen_retry_at = 0.0  # the backoff has passed
+            assert delays == sorted(delays) and delays[0] < delays[-1]  # grows
+            assert delays[-1] == subs._LISTEN_BACKOFF_MAX_S  # to the cap, and no further
+            fake.outcomes.clear()  # the server recovers: the next open succeeds and resets the backoff
+            await _open(server, state, {A})
+            assert state.subscribed == {A} and state.listen_failures == 0
+        finally:
+            if state.listen_task is not None:
+                state.listen_task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_a_changed_set_is_opened_at_once_despite_a_backoff(home, fake_listen):
+    fake = fake_listen(MCPError(-32603, "boom"))
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            await _open(server, state, {A})  # same set, backing off
+            assert len(fake.opened) == 1
+            await _open(server, state, {A, B})  # a new subscription is not held back
+            assert fake.opened[-1] == frozenset({A, B}) and state.subscribed == {A, B}
+        finally:
+            if state.listen_task is not None:
+                state.listen_task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_uris_the_server_names_as_invalid_are_refused_and_the_rest_listened_to(home, fake_listen):
+    store_route("mock", A)
+    store_route("mock", B)
+    fake = fake_listen(MCPError(-32602, f"unknown resource: {B}"))
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A, B})
+            await _open(server, state, {A, B})  # the next pass leaves the named URI out
+            assert fake.opened == [frozenset({A, B}), frozenset({A})]
+            assert state.subscribed == {A} and state.refused == {B}
+            assert state.listening_for == frozenset({A, B})  # so _await_listen_confirmation sees it refused
+            assert await subs._await_listen_confirmation(server, B) is False
+        finally:
+            if state.listen_task is not None:
+                state.listen_task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+    assert set(routes(home)) == {subs._route_name("mock", A), subs._route_name("mock", B)}  # nothing deleted
+
+
+@pytest.mark.parametrize("error,rejected", [
+    (MCPError(-32602, "unknown resource: 'mock://docs/b'."), {B}),
+    (MCPError(-32602, "unknown resource mock://docs/a/x"), set()),  # a sub-resource's name rejects no parent
+    (MCPError(-32602, "bad filter", {"uris": [A]}), {A}),
+    (MCPError(-32603, f"internal error for {A}"), set()),  # not InvalidParams: a failure, not a refusal
+], ids=["message", "child", "data", "other-code"])
+def test_a_rejection_names_only_whole_uris(error, rejected):
+    assert subs._rejected_uris(error, frozenset({A, B})) == rejected
+
+
+def test_a_transient_listen_failure_keeps_the_route(home, fake_listen):
+    store_route("mock", A)
+    fake_listen(TimeoutError())
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            assert state.subscribed == set() and A not in state.refused
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    assert subs._route_name("mock", A) in routes(home)
+
+
 # ---- the tools ----
 
 def tool_server(session=None):

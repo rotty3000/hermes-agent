@@ -503,6 +503,41 @@ def test_a_reconnect_takes_the_lock_back_at_once(home, monkeypatch):
     assert lifetimes == [True, True]
 
 
+def test_a_cancel_during_the_lock_acquire_does_not_keep_the_lock(home, monkeypatch):
+    """The loop is cancelled (a session ends) while its thread is taking the lock: once the thread
+    finishes, the lock is free again, not held by a descriptor no one will close."""
+    real_lock_fd = subs._pm_fs.lock_fd
+    entered, may_finish, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_lock_fd(fd, **kwargs):
+        entered.set()
+        may_finish.wait(10)
+        try:
+            return real_lock_fd(fd, **kwargs)
+        finally:
+            finished.set()
+    monkeypatch.setattr(subs._pm_fs, "lock_fd", slow_lock_fd)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task = asyncio.create_task(subs.run_subscription_loop(server))
+        await async_wait_until(entered.is_set, timeout=5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        may_finish.set()
+        await async_wait_until(finished.is_set, timeout=5)
+        monkeypatch.setattr(subs._pm_fs, "lock_fd", real_lock_fd)
+        probe = subs._HolderLock("mock")
+        try:
+            # The thread's result is handled on the loop after it returns: poll, not one shot.
+            await async_wait_until(lambda: probe.try_acquire(), timeout=5)
+        finally:
+            probe.release()
+
+    asyncio.run(scenario())
+
+
 def test_an_unwritable_home_reads_as_not_acquired(home, monkeypatch):
     def refuse(*args, **kwargs):
         raise PermissionError("read-only home")

@@ -225,33 +225,58 @@ class _HolderLock:
 
     def try_acquire(self) -> bool:
         """Take the lock if it is free. Any failure (a read-only home, a full disk) reads as "held
-        elsewhere", so the caller keeps retrying instead of dying."""
+        elsewhere", so the caller keeps retrying instead of dying. Blocks on the filesystem: from
+        the event loop, use :meth:`acquire`."""
+        if self._fd is None:
+            self._fd = self._open_locked()
+        return self._fd is not None
+
+    async def acquire(self) -> bool:
+        """:meth:`try_acquire` in a thread, safe to cancel: a cancel while the thread is taking the
+        lock lets go of whatever it took once it finishes, instead of leaving a descriptor that
+        holds the lock for the life of the process with no one to close it (quad I3)."""
         if self._fd is not None:
             return True
-        fd = None
+        attempt = asyncio.ensure_future(asyncio.to_thread(self._open_locked))
         try:
+            fd = await asyncio.shield(attempt)
+        except asyncio.CancelledError:
+            attempt.add_done_callback(_close_taken)
+            raise
+        if self._fd is not None:  # a concurrent try_acquire took it meanwhile; keep that one
+            _close_fd(fd)
+            return True
+        self._fd = fd
+        return fd is not None
+
+    def _open_locked(self) -> Optional[int]:
+        try:
+            # 0o700 for a fresh directory; lock_path re-creates it (default mode) if a remover took it.
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-            if _pm_fs.lock_fd(fd, wait=False, timeout=0):
-                self._fd, fd = fd, None
-                return True
+            return _pm_fs.lock_path(self.path, timeout=0, create_dir=True)
         except Exception:
             logger.debug("MCP resource subscriptions: lock %s unavailable", self.path, exc_info=True)
-        finally:
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-        return False
+            return None
 
     def release(self) -> None:
         fd, self._fd = self._fd, None
-        if fd is None:
-            return
-        try:
-            _pm_fs.unlock_fd(fd)
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        _close_fd(fd)
+
+
+def _close_fd(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        _pm_fs.unlock_fd(fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _close_taken(attempt: "asyncio.Future[Optional[int]]") -> None:
+    """Done-callback of an acquire whose caller was cancelled: release what the thread took."""
+    if not attempt.cancelled() and attempt.exception() is None:
+        _close_fd(attempt.result())
 
 
 # ---- per-session state ----
@@ -380,7 +405,7 @@ async def run_subscription_loop(server) -> None:
     try:
         while True:
             event.clear()
-            if state.lock.held or await asyncio.to_thread(state.lock.try_acquire):
+            if state.lock.held or await state.lock.acquire():
                 try:
                     await _reconcile(server, state)
                 except Exception:

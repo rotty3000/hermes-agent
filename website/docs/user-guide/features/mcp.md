@@ -1060,8 +1060,11 @@ The 2026-07-28 revision removed those methods; there Hermes opens one `subscript
 naming every URI, and re-opens it when the set changes or the stream drops. A new stream replaces
 the old one only once the server acknowledges it; if it fails to open, the old one keeps delivering,
 and a set of URIs that keeps failing is retried after a wait that doubles each time, up to 5 minutes
-(a changed set is tried at once). A URI the server rejects by name is left out of the stream and
-reported as refused. That revision lets a
+(a changed set is not held back by that wait: it is tried on the next pass, within 10 seconds, or
+straight away when the change is a subscription made in this process). A URI the server rejects by
+name is left out of the stream and reported as refused (logged once per subscription and connection), and the rest
+are opened on the next pass, within 10 seconds; the rejected URI is offered again every 5 minutes,
+in case the rejection was temporary. That revision lets a
 server report updates for sub-resources of a subscribed URI. When you subscribe on such a connection,
 the approval says the subscription covers the resources under the URI too, and their updates are
 delivered; updates that arrive together are combined into one run that lists the changed URIs (up

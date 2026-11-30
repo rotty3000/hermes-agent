@@ -52,6 +52,7 @@ import urllib.error
 import urllib.request
 import uuid
 import warnings
+from collections.abc import Set as AbstractSet
 from typing import Any, Optional, cast
 
 import hermes_constants
@@ -359,9 +360,13 @@ class _SessionState:
         # left running with no one to end it (quad F1).
         self.streams: dict[asyncio.Task, Optional[frozenset[str]]] = {}
         self.refused: set[str] = set()
-        # URIs a listen request was rejected for by name (InvalidParams), left out of the next open;
-        # and the backoff for a set that keeps failing to open.
-        self.rejected: set[str] = set()
+        # URIs a listen request was rejected for by name (InvalidParams), each with when (monotonic):
+        # left out of the next opens until _LISTEN_BACKOFF_MAX_S has passed, then offered again, as
+        # the rejection may have been transient (quad F6); and the backoff for a set that keeps
+        # failing to open.
+        self.rejected: dict[str, float] = {}
+        # URIs whose refusal was already logged at warning level this session (quad F6).
+        self.refusals_reported: set[str] = set()
         self.listen_failed_for: Optional[frozenset[str]] = None
         self.listen_failures = 0
         self.listen_retry_at = 0.0
@@ -412,17 +417,19 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     so a changed set opens a new stream. The old one keeps delivering until the new one is
     acknowledged, and keeps delivering if the new one fails to open, so a change never opens a gap
     (overlapping updates coalesce in ``changed``). A set that keeps failing to open is retried with
-    a growing backoff; URIs the server rejected by name are left out of the next open (and reported
-    refused) until their route goes away.
+    a growing backoff; URIs the server rejected by name are left out of the next opens (and reported
+    refused) until their route goes away or _LISTEN_BACKOFF_MAX_S passes, when they are offered again.
 
     Streams can overlap (the set changes again while the last change's stream is still opening): the
     newest one answers for every older one still open, ending them all once it is acknowledged. If
     it fails before that, the newest acknowledged stream stays in charge and the others end."""
+    now = time.monotonic()
+    retry = {uri for uri, at in state.rejected.items() if uri in desired and now - at >= _LISTEN_BACKOFF_MAX_S}
+    state.rejected = {uri: at for uri, at in state.rejected.items() if uri in desired and uri not in retry}
     alive = state.listen_task is not None and not state.listen_task.done()
-    if alive and state.listening_for == desired:
+    if alive and state.listening_for == desired and not retry:
         return
-    state.rejected &= desired
-    opening = desired - state.rejected
+    opening = desired - set(state.rejected)
     if not opening:
         state.listen_task, state.listening_for, state.subscribed = None, desired if desired else None, set()
         state.refused = set(state.rejected)
@@ -482,9 +489,7 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             _catch_up(server, state, sorted(established))
             state.listen_failures, state.listen_failed_for = 0, None
             logger.info("MCP server '%s': listening for updates to %d resource(s)", server.name, len(honored))
-            if state.refused:
-                logger.warning("MCP server '%s': subscriptions/listen did not honor %s", server.name,
-                               sorted(state.refused))
+            _report_refused(server, state, state.refused, honored)
             async for event in subscription:
                 if isinstance(event, ResourceUpdated):
                     handle_resource_updated(server, event.uri)
@@ -493,10 +498,10 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
         logger.warning("MCP server '%s': resource listen stream lost (%s); re-opening", server.name, exc)
     except listen_errors as exc:  # listen()'s documented failures
         if not acknowledged and (named := _rejected_uris(exc, uris)):
-            state.rejected |= named
-            logger.warning("MCP server '%s': subscriptions/listen did not honor %s (%s)", server.name,
-                           sorted(named), exc)
-            # Not a failure of the set: the next pass opens the rest at once.
+            now = time.monotonic()
+            state.rejected.update(dict.fromkeys(named, now))
+            _report_refused(server, state, named, frozenset(), detail=exc)
+            # Not a failure of the set: the next loop pass (within _ROUTE_POLL_S) opens the rest.
             await _fall_back(state, me)
             return
         logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name, exc)
@@ -513,6 +518,23 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
     state.subscribed = set()
     if state.listen_task is me:
         state.listen_task, state.listening_for = None, None
+
+
+def _report_refused(server, state: _SessionState, refused: AbstractSet[str], honored: AbstractSet[str], *,
+                    detail: object = None) -> None:
+    """Log the URIs a listen stream did not honor: at warning level once per route and session, until
+    the server honors it (a rejected URI is offered again every _LISTEN_BACKOFF_MAX_S; those retries
+    log at debug level)."""
+    state.refusals_reported -= honored
+    fresh = sorted(set(refused) - state.refusals_reported)
+    again = sorted(set(refused) & state.refusals_reported)
+    suffix = f" ({detail})" if detail is not None else ""
+    if fresh:
+        state.refusals_reported.update(fresh)
+        logger.warning("MCP server '%s': subscriptions/listen did not honor %s%s; offered again every %.0fs",
+                       server.name, fresh, suffix, _LISTEN_BACKOFF_MAX_S)
+    if again:
+        logger.debug("MCP server '%s': subscriptions/listen still does not honor %s%s", server.name, again, suffix)
 
 
 def _rejected_uris(exc: BaseException, uris: frozenset[str]) -> set[str]:

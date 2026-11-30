@@ -941,6 +941,75 @@ def test_a_rejection_names_only_whole_uris(error, rejected):
     assert subs._rejected_uris(error, frozenset({A, B})) == rejected
 
 
+def test_a_rejected_uri_is_tried_again_after_the_backoff_cap_and_logged_once(home, fake_listen, caplog):
+    """InvalidParams may be transient: a URI the server rejected is offered again once
+    _LISTEN_BACKOFF_MAX_S has passed, and the rejection is logged once per route (quad F6)."""
+    store_route("mock", A)
+    store_route("mock", B)
+    rejected = MCPError(-32602, f"unknown resource: {B}")
+    fake = fake_listen(rejected, "ok", rejected, "ok")
+
+    def age_rejection(state):
+        state.rejected[B] -= subs._LISTEN_BACKOFF_MAX_S + 1
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A, B})  # B rejected
+            await _open(server, state, {A, B})  # A alone
+            await _open(server, state, {A, B})  # B still left out: nothing re-opened
+            assert fake.opened == [frozenset({A, B}), frozenset({A})]
+            age_rejection(state)
+            await _open(server, state, {A, B})  # retried: rejected again, A's stream stays in charge
+            await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+            await _open(server, state, {A, B})  # inside the new wait: nothing re-opened
+            assert fake.opened[2:] == [frozenset({A, B})] and state.subscribed == {A}
+            age_rejection(state)
+            await _open(server, state, {A, B})  # retried: honored this time
+            await async_wait_until(lambda: state.subscribed == {A, B}, timeout=5)
+            assert state.refused == set() and fake.open_now == {frozenset({A, B})}
+        finally:
+            for task in _streams_alive():
+                task.cancel()
+            state.lock.release()
+
+    with caplog.at_level(logging.DEBUG, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+    warned = [r for r in caplog.records if r.levelno >= logging.WARNING and B in r.getMessage()]
+    assert len(warned) == 1, [r.getMessage() for r in warned]
+
+
+def test_a_2026_subscribe_catches_up_only_once_the_stream_acknowledges_the_uri(home, posted, fake_listen):
+    """On a 2026-07-28 session the tool queues no re-read of its own: the catch-up runs when the
+    stream naming the URI is acknowledged, so nothing that changes before then is missed (quad F5)."""
+    async def scenario():
+        ack = asyncio.get_running_loop().create_future()
+        fake = fake_listen(ack)
+        server = fake_server()
+        server.session.protocol_version = "2026-07-28"
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            tool = asyncio.create_task(subs._subscribe_resource(server, {"uri": URI}))
+            await async_wait_until(lambda: routes(home), timeout=5)
+            await subs._reconcile(server, state)
+            await async_wait_until(lambda: fake.opened == [frozenset({URI})], timeout=5)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert server.session.reads == [] and not state.catch_up and not state.flushing
+            ack.set_result("ok")
+            assert "subscribed" in await tool
+            await async_wait_until(lambda: server.session.reads == [URI], timeout=5)
+            await _settled(state)
+        finally:
+            for task in _streams_alive():
+                task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+    assert posted == [] and URI in _seen(home)
+
+
 def test_a_transient_listen_failure_keeps_the_route(home, fake_listen):
     store_route("mock", A)
     fake_listen(TimeoutError())

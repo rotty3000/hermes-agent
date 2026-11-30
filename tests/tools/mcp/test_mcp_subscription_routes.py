@@ -3,9 +3,10 @@ the arguments a subscribe call is refused for, the approval prompt that shows th
 server-named URIs that reach a run's prompt (quad review R1, R2).
 
 The rule: the listed invisible, filler and selector characters are refused (or escaped, or removed)
-always, except VS15/VS16 (U+FE0E/U+FE0F) directly after a symbol or emoji, which picks its text or
-emoji presentation (quad F8); any other combining mark (Mn/Me) only when nothing visible carries it
-(it leads the text or follows a space or control character) or past the eighth in a run, so text with
+always, except VS15/VS16 (U+FE0E/U+FE0F) directly after a shown emoji (Unicode Emoji=Yes) or in a
+keycap sequence, where it picks the presentation (quad F8, quad2 QS-S1); any other combining mark
+(Mn/Me) only when nothing visible carries it (it leads the text or follows a space or control
+character), past the eighth in a run, or when it draws nothing of its own (quad2 QS-S2), so text with
 its accents decomposed (NFD), Hebrew points and cantillation, and Indic and Tibetan stacks still pass
 (quad N1).
 """
@@ -42,16 +43,30 @@ STRAY_MARKS = {
     "leading-mn": "\u0301xy", "leading-me": "\u20ddxy", "after-space": "x \u0301y",
     "zalgo-9": f"xa{ZALGO_9}y", "zalgo-9-enclosing": f"xa{ZALGO_9[:8]}\u20ddy",
 }
-# VS15/VS16 anywhere but directly after a symbol or emoji (quad F8).
+# VS15/VS16 anywhere but directly after an emoji (quad F8; quad2 QS-S1: not after any other symbol).
 STRAY_SELECTORS = {
     "vs16-leading": "\ufe0fxy", "vs15-leading": "\ufe0exy", "vs16-after-letter": "xa\ufe0fy",
-    "vs16-after-digit": "x1\ufe0fy", "vs16-keycap": "x1\ufe0f\u20e3y", "vs16-after-space": "x \ufe0fy",
+    "vs16-after-digit": "x1\ufe0fy", "vs16-after-space": "x \ufe0fy",
     "vs16-stacked": "x\u2764\ufe0f\ufe0fy", "vs15-after-vs16": "x\u2764\ufe0f\ufe0ey",
     "vs16-after-mark": "xa\u0301\ufe0fy",
+    # symbols (So/Sk/Sm) that are not emoji
+    "vs16-after-caret": "x^\ufe0fy", "vs16-after-grave": "x`\ufe0fy", "vs16-after-diaeresis": "x\u00a8\ufe0fy",
+    "vs16-after-box-drawing": "x\u2500\ufe0fy", "vs15-after-arrow": "x\u2192\ufe0ey",
+    # after a hidden character (quad2 QT-T4)
+    "vs16-after-braille-blank": "x\u2800\ufe0fy", "vs16-after-zwsp-after-emoji": "x\u2764\u200b\ufe0fy",
+    # a keycap base and VS16 without the keycap, or VS15 in it
+    "keycap-vs15": "x1\ufe0e\u20e3y", "keycap-hash-without-keycap": "x#\ufe0fy",
 }
-HIDDEN = {**{name: _always(ch) for name, ch in ALWAYS_INVISIBLE.items()}, **STRAY_MARKS, **STRAY_SELECTORS}
+# Glyphless combining marks: invisible even on a visible base (quad2 QS-S2).
+GLYPHLESS_MARKS = {
+    "musical-tremolo-1": "\U0001d167", "musical-tremolo-3": "\U0001d169", "musical-staccato": "\U0001d17b",
+    "musical-marcato": "\U0001d182", "musical-doit": "\U0001d185", "musical-flip": "\U0001d18b",
+    "musical-kiei": "\U0001d1aa", "musical-kiei-sharp": "\U0001d1ad",
+}
+HIDDEN = {**{name: _always(ch) for name, ch in ALWAYS_INVISIBLE.items()}, **STRAY_MARKS, **STRAY_SELECTORS,
+          **{name: f"xa{ch}y" for name, ch in GLYPHLESS_MARKS.items()}}
 # Text a user may type: decomposed accents, and the scripts that stack several marks on one base
-# (quad N1); and VS15/VS16 picking a symbol's or emoji's presentation (quad F8).
+# (quad N1); and VS15/VS16 picking an emoji's presentation (quad F8).
 ACCENTED = {
     "nfd-e-acute": "Caf\u0065\u0301", "nfd-vietnamese": "Vi\u0065\u0323\u0302t", "nfc": "Café",
     "hebrew-cantillation": "בְּרֵאשִׁ֖ית", "devanagari": "क़ें", "tibetan": "བསྒྲུབས", "tibetan-hum": "ཧཱུྃ",
@@ -62,8 +77,38 @@ PRESENTATION = {
     "check-vs16-in-text": "done \u2714\ufe0f ok", "skin-tone-vs16": "\U0001f44d\U0001f3fb\ufe0f",
     "left-right-arrow-vs16": "\u2194\ufe0f", "double-bang-vs16": "\u203c\ufe0f", "info-vs16": "\u2139\ufe0f",
     "wavy-dash-vs16": "\u3030\ufe0f",
+    # keycap sequences, a unit (quad2 QS-S3)
+    "keycap-1": "1\ufe0f\u20e3", "keycap-hash": "#\ufe0f\u20e3", "keycap-star-in-text": "press *\ufe0f\u20e3 now",
 }
 ACCENTED.update(PRESENTATION)
+
+
+def test_a_hidden_character_does_not_carry_a_selector():
+    """quad2 QT-T4: the character before a VS15/VS16 must be shown, not merely be a symbol."""
+    assert routes.strip_invisible("\u2800\ufe0f") == ""
+    assert routes.strip_invisible("\u2764\u200b\ufe0f") == "\u2764"
+
+
+@pytest.mark.parametrize("text", STRAY_SELECTORS.values(), ids=STRAY_SELECTORS.keys())
+def test_a_stray_selector_is_escaped_for_the_approval(text):
+    """quad2 QS-S1: what the user approves shows a selector that picks no emoji's presentation."""
+    shown = routes.visible(text)
+    assert shown != text and not routes.has_invisible(shown)
+
+
+@pytest.mark.parametrize("text", PRESENTATION.values(), ids=PRESENTATION.keys())
+def test_an_emoji_presentation_is_shown_as_typed(text):
+    assert routes.visible(text) == text
+
+
+def test_the_emoji_table_covers_the_presentation_bases():
+    """The generated table is the Unicode Emoji=Yes set: spot checks across its blocks."""
+    for ch in "\u00a9\u00ae\u203c\u2122\u2194\u231a\u2328\u25b6\u2600\u2764\u2b50\u3030\u303d\u3299":
+        assert routes._is_emoji(ch), hex(ord(ch))
+    for ch in ("\U0001f004", "\U0001f1e6", "\U0001f3fb", "\U0001f600", "\U0001f9ff", "\U0001fa70", "\U0001faf8"):
+        assert routes._is_emoji(ch), hex(ord(ch))
+    for ch in "^`\u00a8\u00b4\u00af\u00b8\u2192\u2500\u2800a1#*":
+        assert not routes._is_emoji(ch), hex(ord(ch))
 
 
 # ---- the rule ----

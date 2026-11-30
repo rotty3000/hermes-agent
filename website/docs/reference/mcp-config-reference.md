@@ -183,9 +183,10 @@ The subscribe tools refuse a `deliver` over 64 characters, a `deliver_chat_id` o
 with line-break, control or invisible characters, `instructions` over 2000 characters or with
 control or invisible characters other than line breaks and tabs, and a resource `uri` with
 line-break, control or invisible characters. Invisible: format, bidi and tag characters, variation
-selectors, the combining grapheme joiner, Hangul fillers, the braille blank, and combining marks with
+selectors, the combining grapheme joiner, Hangul fillers, the braille blank, combining marks that
+draw nothing of their own (the musical symbol marks), and combining marks with
 no visible character to carry them or more than eight on one character; a variation selector
-directly after a symbol or emoji (`❤️`) is not invisible. See
+directly after an emoji (`❤️`) or in a keycap (`1️⃣`) is not invisible. See
 [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental).
 
 ### Disable resources

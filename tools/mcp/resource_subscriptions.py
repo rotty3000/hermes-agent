@@ -35,16 +35,20 @@ warning.
 
 2026-07-28 streams: a new stream replaces the older ones only once acknowledged; a set that keeps
 failing to open backs off (doubling, up to _LISTEN_BACKOFF_MAX_S, 5 min), and at most
-_MAX_PENDING_STREAMS are opening at once. A URI the server rejects by name (InvalidParams) is left
-out of the next opens and offered again once _LISTEN_BACKOFF_MAX_S (5 min) has passed, never sooner.
+_MAX_PENDING_STREAMS are opening at once; an open not acknowledged within _OPEN_ACK_TIMEOUT_S (30 s)
+is cancelled and fails like any other, so those openings cannot hold the cap for good. A URI the
+server rejects by name (InvalidParams) is left out of the next opens and offered again once
+_LISTEN_BACKOFF_MAX_S (5 min) has passed, never sooner.
 Every stream task the session opened is in its state's registry (``stream_tasks``), so none outlives
 the session unended. If the SDK's listen names failed to import, a pass opens nothing, warns, and backs
 off like a failed open.
 
-Teardown: when the session ends, ending its streams and forwards, the lock thread and a seen.json
-write still under way share one _TEARDOWN_BUDGET_S (3.5 s, below the session teardown's 5 s wait for
-its tasks, ``connection._stop_session_tasks``); anything still running at the deadline is left to end on its own, logged once. The
-lock is released in an inner ``finally``, so a repeated cancel during the teardown cannot keep it.
+Teardown: when the session ends, ending its streams and forwards, the lock thread, a seen.json
+write still under way and the lock's release share one _TEARDOWN_BUDGET_S (3.5 s, below the
+session teardown's 5 s wait for its tasks, ``connection._stop_session_tasks``); anything still
+running at the deadline is left to end on its own, logged once. The lock is released in an inner
+``finally``, in its own thread (its wait for a write must not stall the event loop), and that
+release runs to its end through a repeated cancel, so the cancel cannot keep the lock.
 
 Known gaps: an update is dropped when the gateway stays unreachable past the retries, when the route's
 secret is one the shared Standard Webhooks signer refuses (blank or undecodable; not retried), or when the
@@ -112,17 +116,20 @@ _RPC_TIMEOUT_S = 30.0
 # holder re-reads the routes file for subscriptions made by another process.
 _LEADER_RETRY_S = 15.0
 _ROUTE_POLL_S = 10.0
-# A session's whole teardown (ending its streams and forwards, then waiting for a lock thread and a
-# seen.json write still under way) shares this one budget; anything still running at its end is
-# left to finish on its own. With the release's wait for a write (_RELEASE_WRITE_WAIT_S) it stays
-# below the session teardown's wait for its tasks (``connection._stop_session_tasks``, 5 s), so the lock is
-# free before the next session's loop asks for it.
+# A session's whole teardown (ending its streams and forwards, waiting for a lock thread and a
+# seen.json write still under way, then the release's own wait for a write, at most
+# _RELEASE_WRITE_WAIT_S and run off the event loop) shares this one budget; anything still running
+# at its end is left to finish on its own. It stays below the session teardown's wait for its
+# tasks (``connection._stop_session_tasks``, 5 s), so the lock is free before the next session's
+# loop asks for it.
 _TEARDOWN_BUDGET_S = 3.5
 _RELEASE_WRITE_WAIT_S = 1.0
 # How long a stream that was replaced, or that a failed open falls back from, is waited for to end.
 _STREAM_END_WAIT_S = 2.0
-# How many listen streams may be opening (not yet acknowledged) at once (quad2 QP-P3).
+# How many listen streams may be opening (not yet acknowledged) at once (quad2 QP-P3), and how long
+# one may stay opening before it is cancelled and counted a failed open (as long as any other request).
 _MAX_PENDING_STREAMS = 2
+_OPEN_ACK_TIMEOUT_S = 30.0
 # How many times a catch-up re-read (or a first subscribe's baseline read) is tried, one loop pass
 # apart, before it is given up with a warning (quad2 QI-D3).
 _CATCH_UP_ATTEMPTS = 3
@@ -346,19 +353,47 @@ class _HolderLock:
             logger.debug("MCP resource subscriptions: lock %s unavailable", self.path, exc_info=True)
             return None
 
-    def release(self) -> None:
+    def release(self, wait: Optional[float] = None) -> None:
         """Let go of the lock, once a seen.json write under way has ended (bounded: a write stuck
-        past _RELEASE_WRITE_WAIT_S is let land, as the lock must not be kept for it)."""
-        writing_done = self.writing.acquire(timeout=_RELEASE_WRITE_WAIT_S)
+        past *wait*, _RELEASE_WRITE_WAIT_S by default, is let land, as the lock must not be kept for
+        it). Blocks while it waits: from the event loop, use :meth:`release_off_loop`."""
+        wait = _RELEASE_WRITE_WAIT_S if wait is None else max(0.0, wait)
+        writing_done = self.writing.acquire(timeout=wait)
         try:
             fd, self._fd = self._fd, None
         finally:
             if writing_done:
                 self.writing.release()
         if not writing_done:
-            logger.warning("MCP resource subscriptions: a write of %s still under way after %.0fs; letting go "
-                           "of the lock anyway", self.seen_path, _RELEASE_WRITE_WAIT_S)
+            logger.warning("MCP resource subscriptions: a write of %s still under way after %.1fs; letting go "
+                           "of the lock anyway", self.seen_path, wait)
         _close_fd(fd)
+
+    async def release_off_loop(self, wait: float) -> bool:
+        """:meth:`release` in its own thread, so its wait for a write does not stall the event loop
+        (every MCP server's session runs on it). Its own thread, not the loop's shared executor, so
+        it never queues behind other work and stays within the teardown's budget. A cancel of the
+        caller is waited through (as :func:`_through_cancels`) and never reaches the thread, so the
+        release always runs to its end. True when a cancel was swallowed meanwhile; the caller
+        re-raises it once done. When no thread can start (interpreter shutdown) it releases inline."""
+        loop = asyncio.get_running_loop()
+        released: asyncio.Future[None] = loop.create_future()
+
+        def run() -> None:
+            try:
+                self.release(wait)
+            except Exception:
+                logger.warning("MCP resource subscriptions: releasing %s failed", self.path, exc_info=True)
+            finally:
+                with contextlib.suppress(RuntimeError):  # the loop closed meanwhile: no one waits
+                    loop.call_soon_threadsafe(_resolve, released)
+        try:
+            # health: allow HX012 -- the release needs no profile scope: its paths were resolved in __init__
+            threading.Thread(target=run, name="mcp-subscriptions-release", daemon=True).start()
+        except RuntimeError:
+            self.release(0.0)
+            return False
+        return await _through_cancels(released)
 
 
 def _close_fd(fd: Optional[int]) -> None:
@@ -375,6 +410,11 @@ def _close_taken(attempt: "asyncio.Future[Optional[int]]") -> None:
     """Done-callback of an acquire whose caller was cancelled: release what the thread took."""
     if not attempt.cancelled() and attempt.exception() is None:
         _close_fd(attempt.result())
+
+
+def _resolve(future: "asyncio.Future[None]") -> None:
+    if not future.done():
+        future.set_result(None)
 
 
 # ---- per-session state ----
@@ -515,7 +555,8 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     Streams can overlap (the set changes again while the last change's stream is still opening): the
     newest one answers for every older one still open, ending them all once it is acknowledged. If
     it fails before that, the newest acknowledged stream stays in charge and the others end. At most
-    _MAX_PENDING_STREAMS are opening at once; a further changed set waits for a later pass (quad2 QP-P3)."""
+    _MAX_PENDING_STREAMS are opening at once; a further changed set waits for a later pass (quad2 QP-P3),
+    and each opening one is given up at _OPEN_ACK_TIMEOUT_S (``_listen``), so the wait is bounded."""
     now = time.monotonic()
     retry = {uri for uri, at in state.rejected.items() if uri in desired and now - at >= _LISTEN_BACKOFF_MAX_S}
     state.rejected = {uri: at for uri, at in state.rejected.items() if uri in desired}
@@ -603,7 +644,11 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
     MCPError = cast(type[Exception], sdk["MCPError"])  # not None: checked above
     acknowledged = False
     try:
-        async with listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
+        # An open the server never acknowledges is cancelled at the deadline and fails like any other
+        # (backoff), so the pending streams it counts toward _MAX_PENDING_STREAMS cannot wedge.
+        async with asyncio.timeout(_OPEN_ACK_TIMEOUT_S) as opening, \
+                listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
+            opening.reschedule(None)  # acknowledged: the stream stays open for as long as it lasts
             acknowledged = True
             honored: set[str] = set(subscription.honored.resource_subscriptions or ())
             older = _older_streams(state, me)
@@ -634,7 +679,8 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             # Not a failure of the set: the next loop pass (within _ROUTE_POLL_S) opens the rest.
             await _fall_back(server, state, me)
             return
-        logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name, exc)
+        logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name,
+                       exc if str(exc) or acknowledged else f"not acknowledged within {_OPEN_ACK_TIMEOUT_S:g}s")
     except Exception:  # anything else: the next pass re-opens the stream, so log it and end here
         logger.warning("MCP server '%s': resource listen stream failed", server.name, exc_info=True)
     if not acknowledged:
@@ -738,26 +784,35 @@ async def run_subscription_loop(server) -> None:
                 delay = _LEADER_RETRY_S
             await waker.sleep(delay)
     finally:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _TEARDOWN_BUDGET_S
         interrupted = False
         try:
-            interrupted = await _through_cancels(_wind_down(server, state))
+            # The release's wait for a write is kept out of the wind-down's share of the budget.
+            wind_down_until = deadline - min(_RELEASE_WRITE_WAIT_S, _TEARDOWN_BUDGET_S / 2)
+            interrupted = await _through_cancels(_wind_down(server, state, wind_down_until))
         finally:
             # Always reached, however the waits above ended: a lock kept past here would be held for
-            # the life of the process with no session to use it (quad2 QI-D1).
-            state.lock.release()
-            if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
-                server._resource_subscription_state = None
-            waker.close()
+            # the life of the process with no session to use it (quad2 QI-D1). Its wait for a write
+            # runs off the event loop, within what is left of the budget, and to its end through any
+            # cancel.
+            try:
+                wait = min(_RELEASE_WRITE_WAIT_S, max(0.0, deadline - loop.time()))
+                interrupted = await state.lock.release_off_loop(wait) or interrupted
+            finally:
+                if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
+                    server._resource_subscription_state = None
+                waker.close()
         if interrupted:
             raise asyncio.CancelledError  # the cancel that landed on the teardown, passed on once the lock is free
 
 
-async def _wind_down(server, state: _SessionState) -> None:
+async def _wind_down(server, state: _SessionState, deadline: float) -> None:
     """End the session's streams and forwards, then wait for a lock thread and a seen.json write still
-    under way (neither may outlive the hold on the lock), all within one _TEARDOWN_BUDGET_S. Anything
-    still running at its end is left to finish on its own, logged once (quad2 QI-D2, QP-P2)."""
+    under way (neither may outlive the hold on the lock), all by *deadline* (loop time; the session's
+    teardown keeps the rest of _TEARDOWN_BUDGET_S for the release). Anything still running then is
+    left to finish on its own, logged once (quad2 QI-D2, QP-P2)."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _TEARDOWN_BUDGET_S
 
     def left() -> float:
         return max(0.0, deadline - loop.time())

@@ -220,12 +220,119 @@ def test_a_second_cancel_during_the_teardown_still_lets_go_of_the_lock(home, mon
     asyncio.run(scenario())
 
 
+async def _teardown_with_the_write_mutex_held(server, monkeypatch, *, cancel_again: bool):
+    """Cancel the loop while another thread holds the seen.json write mutex: the release waits on it.
+    Returns (ticks of another task while the teardown ran, the loop's task, its state)."""
+    task, state = await start_holding_loop(server)
+    writer_holds, writer_may_go = threading.Event(), threading.Event()
+
+    def writer():
+        with state.lock.writing:
+            writer_holds.set()
+            writer_may_go.wait(10)
+    holder = threading.Thread(target=writer)
+    holder.start()
+    assert writer_holds.wait(5)
+    ticks = 0
+
+    async def ticker():  # another task on the loop: it only advances while the loop is free
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0)
+            ticks += 1
+
+    async def loop_runs_on():
+        start = ticks
+        await async_wait_until(lambda: ticks >= start + 50, timeout=5)
+
+    def release_waiting():
+        return any(t.name == "mcp-subscriptions-release" for t in threading.enumerate())
+    ticking = asyncio.create_task(ticker())
+    try:
+        task.cancel()
+        await async_wait_until(release_waiting, timeout=5)
+        await loop_runs_on()
+        if cancel_again:
+            task.cancel()  # lands while the release waits on the write mutex
+            await loop_runs_on()
+        assert not task.done() and state.lock.held  # still waiting on the write
+        writer_may_go.set()
+        await asyncio.wait([task], timeout=5)
+    finally:
+        writer_may_go.set()
+        ticking.cancel()
+        await asyncio.to_thread(holder.join)
+    return ticks, task, state
+
+
+def test_the_release_does_not_block_the_event_loop(home, monkeypatch):
+    """The teardown's release waits for a seen.json write off the event loop, so every other task
+    (every MCP server's) keeps running meanwhile (quad task-5 review, ruling 1)."""
+    monkeypatch.setattr(subs, "_RELEASE_WRITE_WAIT_S", 2.0)
+    monkeypatch.setattr(subs, "_reconcile", _no_pass)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        ticks, task, state = await _teardown_with_the_write_mutex_held(server, monkeypatch, cancel_again=False)
+        assert ticks >= 10, f"the loop ticked {ticks} times while the release waited"
+        assert task.done() and not state.lock.held and _lock_is_free()
+
+    asyncio.run(scenario())
+
+
+def test_a_second_cancel_while_the_release_waits_still_lets_go_of_the_lock(home, monkeypatch):
+    """A cancel landing while the off-loop release waits on a write: the release still runs to its
+    end, then the cancel is passed on (quad2 QI-D1 kept with ruling 1)."""
+    monkeypatch.setattr(subs, "_RELEASE_WRITE_WAIT_S", 2.0)
+    monkeypatch.setattr(subs, "_reconcile", _no_pass)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        _ticks, task, state = await _teardown_with_the_write_mutex_held(server, monkeypatch, cancel_again=True)
+        assert task.done() and task.cancelled()
+        assert not state.lock.held and _lock_is_free() and subs._state(server) is None
+
+    asyncio.run(scenario())
+
+
+def test_the_teardown_with_the_release_stays_within_its_budget(home, monkeypatch):
+    """A write that never ends: the whole teardown, the release's wait included, ends within
+    _TEARDOWN_BUDGET_S, which stays below the session teardown's wait for its tasks."""
+    from tools.mcp import connection
+    assert subs._TEARDOWN_BUDGET_S < connection._SESSION_TASK_STOP_S
+    monkeypatch.setattr(subs, "_TEARDOWN_BUDGET_S", 0.6)
+    monkeypatch.setattr(subs, "_reconcile", _no_pass)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task, state = await start_holding_loop(server)
+        state.lock.writing.acquire()  # a write that does not end within the teardown
+        try:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            task.cancel()
+            await asyncio.wait([task], timeout=5)
+            assert task.done() and loop.time() - started < 0.6 + 0.3
+            assert not state.lock.held and _lock_is_free()
+        finally:
+            state.lock.writing.release()
+
+    asyncio.run(scenario())
+
+
+async def _no_pass(server, state):
+    return None
+
+
 def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budget(home, monkeypatch, caplog):
     """A listen stream whose close hangs: the teardown gives up on it at the budget, lets go of the
     lock, and the next session's loop takes the lock at once, not one _LEADER_RETRY_S later
     (quad2 QI-D2, QP-P2)."""
     from tools.mcp import connection
-    assert subs._TEARDOWN_BUDGET_S + subs._RELEASE_WRITE_WAIT_S < connection._SESSION_TASK_STOP_S
+    assert subs._TEARDOWN_BUDGET_S < connection._SESSION_TASK_STOP_S  # the release's wait is inside it
     monkeypatch.setattr(subs, "_TEARDOWN_BUDGET_S", 0.5)
     monkeypatch.setattr(subs, "_LEADER_RETRY_S", 30.0)
 
@@ -249,7 +356,7 @@ def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budg
         await asyncio.wait([task], timeout=5)
         took = loop.time() - started
         try:
-            assert task.done(), "the teardown waited on the stream past the transport's cap"
+            assert task.done(), "the teardown waited on the stream past the session teardown's cap"
             assert took < subs._TEARDOWN_BUDGET_S + 1.0 and not stubborn.done()
             assert not state.lock.held
             following, _state = await start_holding_loop(server)

@@ -425,6 +425,55 @@ def test_no_more_than_two_streams_open_at_once(home, fake_listen):
     asyncio.run(scenario())
 
 
+def test_opens_that_never_ack_time_out_and_free_the_pending_cap(home, fake_listen, monkeypatch):
+    """Two opens the server never acknowledges (and that honour their cancel): each is cancelled at
+    _OPEN_ACK_TIMEOUT_S and fails like any open (backoff), so the _MAX_PENDING_STREAMS cap they held
+    lets a newer set open instead of wedging forever (quad task-5 review, ruling 2)."""
+    monkeypatch.setattr(subs, "_OPEN_ACK_TIMEOUT_S", 0.2)
+    C = "mock://docs/c"
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        fake = fake_listen(loop.create_future(), loop.create_future())  # never resolved
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await subs._reconcile_listen(server, state, frozenset({A}))
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: len(fake.opened) == 2, timeout=5)
+            await subs._reconcile_listen(server, state, frozenset({A, B, C}))
+            assert len(fake.opened) == 2  # at the cap, the newer set still waits
+            await async_wait_until(lambda: not _streams_alive(state), timeout=5)
+            assert state.listen_failed_for == frozenset({A, B}) and state.listen_failures >= 1  # backing off
+            assert state.listen_task is None and state.subscribed == set()
+            await _open(server, state, {A, B, C})
+            assert fake.opened[-1] == frozenset({A, B, C}) and state.subscribed == {A, B, C}
+        finally:
+            await _cancel_streams(state, fake)
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_an_acknowledged_stream_outlives_the_open_deadline(home, fake_listen, monkeypatch):
+    """The deadline covers the open only: once acknowledged, a stream stays open past it."""
+    monkeypatch.setattr(subs, "_OPEN_ACK_TIMEOUT_S", 0.1)
+
+    async def scenario():
+        fake = fake_listen()
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            task = await _open(server, state, {A})
+            await asyncio.sleep(0.3)  # health: allow HX013 -- the open deadline passing IS the behaviour under test
+            assert not task.done() and state.subscribed == {A}
+        finally:
+            await _cancel_streams(state, fake)
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
 def test_a_due_rejected_uri_keeps_its_timestamp_through_a_backoff(home, fake_listen):
     """A rejected URI that comes due while the set is backing off stays rejected, with when it was,
     until a pass actually offers it again: it is neither lost from the retry nor offered sooner than

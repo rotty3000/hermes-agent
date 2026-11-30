@@ -553,12 +553,13 @@ def handle_resource_updated(server, uri: str) -> None:
         owner = _owning_uri(uri, state.subscribed, subtree=subtree)
         if owner is None and state.modern and _owning_uri(uri, state.subscribed, subtree=state.subscribed):
             logger.debug("MCP server '%s': update for %s ignored: it is under a subscription approved for "
-                         "its exact URI only", server.name, uri)
+                         "its exact URI only", server.name, _clean_text(uri, _MAX_NOTIFIED_URI_CHARS))
             return
     if state is None or owner is None:
-        logger.debug("MCP server '%s': resource update for %s not subscribed here (ignored)", server.name, uri)
+        logger.debug("MCP server '%s': resource update for %s not subscribed here (ignored)", server.name,
+                     _clean_text(uri, _MAX_NOTIFIED_URI_CHARS))
         return
-    logger.info("MCP server '%s': resource updated %s", server.name, uri)
+    logger.info("MCP server '%s': resource updated %s", server.name, _clean_text(uri, _MAX_NOTIFIED_URI_CHARS))
     state.catch_up.discard(owner)  # an update the server sent: forwarded as one, baseline or not
     _queue(server, state, owner, uri)
 
@@ -623,11 +624,13 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
                 await _record_seen(state, owner, seen)  # the first subscribe: the baseline
             return
         logger.info("MCP server '%s': %s changed while it was not subscribed; forwarding it", server.name, owner)
-    # Every URI below was named by the server: cleaned (_clean_text) before it reaches the payload.
-    listed = [_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in sorted(changed)[:_MAX_CHANGED_URIS]]
+    # Every URI below was named by the server: cleaned (_clean_text) before it reaches the payload, and
+    # listed once per cleaned text (two that differ only by a removed character read the same).
+    cleaned = sorted({_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in changed})
+    listed = cleaned[:_MAX_CHANGED_URIS]
     header = [f"Resource: {_clean_text(read_uri, _MAX_NOTIFIED_URI_CHARS)}"]
     if len(changed) > 1:
-        more = f" (and {len(changed) - len(listed)} more)" if len(changed) > len(listed) else ""
+        more = f" (and {len(cleaned) - len(listed)} more)" if len(cleaned) > len(listed) else ""
         header.append("Changed: " + ", ".join(listed) + more)
     data = _fenced("\n".join(header) + "\n\n" + content)
     digest = hashlib.sha256(data.encode()).hexdigest()
@@ -685,7 +688,8 @@ async def _read_content(server, uri: str) -> tuple[str, str]:
         async with server._rpc_lock:
             result = await asyncio.wait_for(server.session.read_resource(uri), timeout=_RPC_TIMEOUT_S)
     except _rpc_errors() as exc:
-        logger.warning("MCP server '%s': re-reading updated resource %s failed: %s", server.name, uri, exc)
+        logger.warning("MCP server '%s': re-reading updated resource %s failed: %s", server.name,
+                       _clean_text(uri, _MAX_NOTIFIED_URI_CHARS), exc)
         return "", _READ_FAILED_NOTE
     parts, total, binary = [], 0, 0
     for block in getattr(result, "contents", None) or []:
@@ -788,8 +792,9 @@ def _args_error(args: dict) -> Optional[str]:
         return f"'uri' is limited to {_MAX_URI_CHARS} characters"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in uri):
         return "'uri' must not contain control or line-break characters"
-    if any(_routes.is_invisible(ch) for ch in uri):
-        return "'uri' must not contain invisible (format, bidi or tag) characters"
+    if _routes.has_invisible(uri):
+        return ("'uri' must not contain invisible characters (format, bidi, tag, filler or variation "
+                "selector characters, or combining marks with no visible character to carry them)")
     return _routes.subscribe_args_error(args)
 
 
@@ -814,7 +819,8 @@ def _consent_error(server_name: str, args: dict, *, modern: bool) -> Optional[st
                  f"receives up to {_MAX_CONTENT_CHARS:,} characters of the resource's content from the server, "
                  f"follows the instructions below and sends its result to {_routes.deliver_target(args)}. The "
                  "run can search and fetch web pages, so treat the server as able to influence what it does.",
-        detail=f"Instructions: {args.get('instructions') or 'Summarize what changed.'}",
+        # Escaped (line breaks too), so the instructions can't print a line below the question.
+        detail=f"Instructions: {_routes.visible(args.get('instructions') or 'Summarize what changed.')}",
         surface=f"mcp-resources/{server_name}", title=f"MCP server '{server_name}' resource subscription",
         what="resource subscription", deliver_chat_id=args.get("deliver_chat_id"))
 

@@ -360,7 +360,8 @@ def _consent_error(server_name: str, args: dict) -> Optional[str]:
         question=f"Subscribe to MCP event '{_routes.visible(args['name'])}' from server '{server_name}'? Each event "
                  f"starts an unattended agent run that follows the instructions below and sends its result to "
                  f"{_routes.deliver_target(args)}.",
-        detail=f"Instructions: {args.get('instructions') or 'Summarize what happened.'}\n"
+        # Escaped (line breaks too), so the instructions can't print a line of their own.
+        detail=f"Instructions: {_routes.visible(args.get('instructions') or 'Summarize what happened.')}\n"
                f"Arguments: {json.dumps(args.get('arguments') or {})[:500]}",
         surface=f"mcp-events/{server_name}", title=f"MCP server '{server_name}' event subscription",
         what="event subscription", deliver_chat_id=args.get("deliver_chat_id"))

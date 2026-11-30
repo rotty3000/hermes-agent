@@ -180,9 +180,11 @@ Events (only on servers with `events: true`):
 - `unsubscribe_event`
 
 The subscribe tools refuse a `deliver` over 64 characters, a `deliver_chat_id` over 256, either one
-with line-break, control or invisible (format, bidi, tag) characters, `instructions` over 2000
-characters or with control or invisible characters other than line breaks and tabs, and a resource
-`uri` with line-break, control or invisible characters. See
+with line-break, control or invisible characters, `instructions` over 2000 characters or with
+control or invisible characters other than line breaks and tabs, and a resource `uri` with
+line-break, control or invisible characters. Invisible: format, bidi and tag characters, variation
+selectors, the combining grapheme joiner, Hangul fillers, the braille blank, and combining marks with
+no visible character to carry them or more than two on one character. See
 [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental).
 
 ### Disable resources

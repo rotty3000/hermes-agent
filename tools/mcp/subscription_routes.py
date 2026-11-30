@@ -60,22 +60,62 @@ def load_routes(server_name: str, block_key: str) -> dict[str, dict]:
 MAX_FIELD_CHARS = {"deliver": 64, "deliver_chat_id": 256}
 
 
+# Characters that render as nothing (or as blank space) whatever surrounds them, beyond the Cf
+# category: the combining grapheme joiner, variation selectors (FE00-FE0F and the plane-14
+# supplement, the known smuggling channel), Mongolian free variation selectors, the Hangul fillers,
+# the braille blank, the Khmer inherent vowels, and the plane-14 tag block.
+_INVISIBLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+                     (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0),
+                     (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
+# How many combining marks one visible character may carry (two covers NFD-decomposed Latin and
+# Vietnamese accents); the rest of a longer run is treated as invisible.
+MAX_COMBINING_MARKS = 2
+
+
 def is_invisible(ch: str) -> bool:
     """Format characters (zero-width, bidi embedding/override/isolate, soft hyphen, BOM) and the
-    plane-14 tag block: they render as nothing or reorder what is shown, but the model sees them."""
-    return unicodedata.category(ch) == "Cf" or "\U000e0000" <= ch <= "\U000e007f"
+    ``_INVISIBLE_RANGES`` above: they render as nothing or reorder what is shown, but the model sees them."""
+    if unicodedata.category(ch) == "Cf":
+        return True
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _INVISIBLE_RANGES)
+
+
+def _hidden(text: str) -> list[bool]:
+    """Per character of *text*: whether it is hidden. That is every ``is_invisible`` character, and a
+    combining mark (Mn, Me) with no visible character to carry it (at the start, or after a space,
+    control or invisible character) or past the first ``MAX_COMBINING_MARKS`` on one character."""
+    flags, carried, run = [], False, 0
+    for ch in text:
+        if is_invisible(ch):
+            flags.append(True)
+            continue
+        category = unicodedata.category(ch)
+        if category in ("Mn", "Me"):
+            run += 1
+            flags.append(not carried or run > MAX_COMBINING_MARKS)
+            continue
+        carried, run = category[0] not in "CZ", 0
+        flags.append(False)
+    return flags
+
+
+def has_invisible(text: str) -> bool:
+    """True when *text* holds a hidden character (``_hidden``): refused in what the user approves."""
+    return any(_hidden(text))
 
 
 def strip_invisible(text: str) -> str:
-    """*text* without invisible characters (``is_invisible``), for server-sent text we can't refuse."""
+    """*text* without hidden characters (``_hidden``), for server-sent text we can't refuse."""
     text = strip_tool_metadata_text(text)
-    return "".join(ch for ch in text if not is_invisible(ch))
+    return "".join(ch for ch, hidden in zip(text, _hidden(text)) if not hidden)
 
 
 def visible(text: str) -> str:
-    """*text* for a prompt the user approves: every non-printable character escaped the way
-    ``repr`` writes it, so what the user reads is what is approved."""
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+    """*text* for a prompt the user approves: every non-printable or hidden (``_hidden``) character
+    escaped the way ``repr`` writes it, so what the user reads is what is approved."""
+    return "".join(ch.encode("unicode_escape").decode("ascii") if hidden or not ch.isprintable() else ch
+                   for ch, hidden in zip(text, _hidden(text)))
 
 
 def code_span(text: str) -> str:
@@ -89,14 +129,16 @@ def code_span(text: str) -> str:
 def subscribe_args_error(args: dict) -> Optional[str]:
     """Validation of the delivery arguments both subscribe tools take, run before the user is asked.
     ``deliver`` and ``deliver_chat_id`` are short and single-line, with no control or invisible
-    characters; ``instructions`` may span lines but carries no other control or invisible characters."""
+    characters; ``instructions`` may span lines but carries no other control or invisible characters.
+    Invisible means ``has_invisible``: the listed invisible characters, and stray or stacked combining marks."""
     instructions = args.get("instructions")
     if instructions is not None and not isinstance(instructions, str):
         return "'instructions' must be a string"
     if isinstance(instructions, str):
         if len(instructions) > MAX_INSTRUCTIONS_CHARS:
             return f"'instructions' is limited to {MAX_INSTRUCTIONS_CHARS} characters"
-        if any(is_invisible(ch) or (unicodedata.category(ch) == "Cc" and ch not in "\n\t") for ch in instructions):
+        if has_invisible(instructions) or any(unicodedata.category(ch) == "Cc" and ch not in "\n\t"
+                                              for ch in instructions):
             return "'instructions' must not contain control or invisible characters (line breaks and tabs are fine)"
     for key, limit in MAX_FIELD_CHARS.items():
         value = args.get(key)
@@ -106,7 +148,7 @@ def subscribe_args_error(args: dict) -> Optional[str]:
             return f"'{key}' must be a string"
         if len(value) > limit:
             return f"'{key}' is limited to {limit} characters"
-        if any(is_invisible(ch) or unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
+        if has_invisible(value) or any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
             return f"'{key}' must not contain control, line-break or invisible characters"
     return None
 

@@ -1,0 +1,170 @@
+"""Invisible characters at every sink the subscription tools share (``tools.mcp.subscription_routes``):
+the arguments a subscribe call is refused for, the approval prompt that shows them, and the
+server-named URIs that reach a run's prompt (quad review R1, R2).
+
+The rule: the listed invisible, filler and selector characters are refused (or escaped, or removed)
+always; any other combining mark (Mn/Me) only when nothing visible carries it (it leads the text or
+follows a space or control character) or when it is the third or later in a run, so text with its
+accents decomposed (NFD) still passes.
+"""
+
+import asyncio
+import json
+
+import pytest
+
+from tools.mcp import events
+from tools.mcp import resource_subscriptions as subs
+from tools.mcp import subscription_routes as routes
+
+# Each class the task-1 review found passing, by one representative or more.
+ALWAYS_INVISIBLE = {
+    "cgj": "\u034f", "vs1": "\ufe00", "vs16": "\ufe0f", "vs17": "\U000e0100", "vs256": "\U000e01ef",
+    "mongolian-fvs1": "\u180b", "mongolian-fvs4": "\u180f", "hangul-choseong-filler": "\u115f",
+    "hangul-jungseong-filler": "\u1160", "hangul-filler": "\u3164", "halfwidth-hangul-filler": "\uffa0",
+    "braille-blank": "\u2800", "khmer-aq": "\u17b4", "khmer-aa": "\u17b5",
+    # already refused before R1: still refused
+    "zwsp": "\u200b", "rlo": "\u202e", "tag": "\U000e0041",
+}
+
+
+def _always(ch: str) -> str:
+    return f"x{ch}y"
+
+
+# Combining marks with nothing visible to carry them, or stacked past two.
+STRAY_MARKS = {
+    "leading-mn": "\u0301xy", "leading-me": "\u20ddxy", "after-space": "x \u0301y",
+    "stacked-3": "xa\u0301\u0302\u0303y", "stacked-enclosing": "xa\u0301\u0302\u20ddy",
+}
+HIDDEN = {**{name: _always(ch) for name, ch in ALWAYS_INVISIBLE.items()}, **STRAY_MARKS}
+# Decomposed accents a user may type: one or two marks on a visible base.
+ACCENTED = {"nfd-e-acute": "Caf\u0065\u0301", "nfd-vietnamese": "Vi\u0065\u0323\u0302t", "nfc": "Café"}
+
+
+# ---- the rule ----
+
+@pytest.mark.parametrize("ch", ALWAYS_INVISIBLE.values(), ids=ALWAYS_INVISIBLE.keys())
+def test_each_listed_class_is_invisible(ch):
+    assert routes.is_invisible(ch)
+
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+def test_text_with_a_hidden_character_is_detected(text):
+    assert routes.has_invisible(text)
+
+
+@pytest.mark.parametrize("text", ACCENTED.values(), ids=ACCENTED.keys())
+def test_accented_text_is_not(text):
+    assert not routes.has_invisible(text)
+
+
+# ---- sink 1: subscribe arguments, refused before the user is asked ----
+
+_RESOURCE_FIELDS = ("uri", "instructions", "deliver", "deliver_chat_id")
+_EVENT_FIELDS = ("instructions", "deliver", "deliver_chat_id")
+
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+@pytest.mark.parametrize("field", _RESOURCE_FIELDS)
+def test_resource_subscribe_args_with_hidden_characters_are_refused(field, text):
+    error = subs._args_error({"uri": "mock://docs/a", field: text})
+    assert error and "invisible" in error and repr(field) in error
+
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+@pytest.mark.parametrize("field", _EVENT_FIELDS)
+def test_event_subscribe_args_with_hidden_characters_are_refused(field, text):
+    error = events._event_args_error({"name": "e", field: text}, delivery=True)
+    assert error and "invisible" in error and repr(field) in error
+
+
+@pytest.mark.parametrize("text", ACCENTED.values(), ids=ACCENTED.keys())
+@pytest.mark.parametrize("field", _RESOURCE_FIELDS)
+def test_accented_subscribe_args_are_accepted(field, text):
+    assert subs._args_error({"uri": "mock://docs/a", field: f"mock://{text}" if field == "uri" else text}) is None
+    if field != "uri":
+        assert events._event_args_error({"name": "e", field: text}, delivery=True) is None
+
+
+# ---- sink 2: the approval prompt shows them escaped ----
+
+def _asked(monkeypatch) -> list[str]:
+    shown: list[str] = []
+    monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                        lambda message, detail, **k: shown.append(f"{message}\n{detail}") or "accept")
+    return shown
+
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+@pytest.mark.parametrize("field", ["uri", "instructions", "deliver", "deliver_chat_id"])
+def test_the_resource_approval_escapes_hidden_characters(monkeypatch, field, text):
+    shown = _asked(monkeypatch)
+    args = {"uri": "mock://docs/a", "deliver": "log", field: text}
+    assert subs._consent_error("mock", args, modern=False) is None
+    assert not routes.has_invisible(shown[0]), shown[0]
+    assert "\\u" in shown[0] or "\\U" in shown[0]
+
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+@pytest.mark.parametrize("field", ["name", "instructions", "deliver", "deliver_chat_id"])
+def test_the_event_approval_escapes_hidden_characters(monkeypatch, field, text):
+    shown = _asked(monkeypatch)
+    args = {"name": "feed.created", "deliver": "log", field: text}
+    assert events._consent_error("srv", args) is None
+    assert not routes.has_invisible(shown[0]), shown[0]
+
+
+@pytest.mark.parametrize("text", ACCENTED.values(), ids=ACCENTED.keys())
+def test_the_approval_shows_accented_text_as_typed(monkeypatch, text):
+    shown = _asked(monkeypatch)
+    assert subs._consent_error("mock", {"uri": "mock://docs/a", "instructions": text}, modern=False) is None
+    assert text in shown[0]
+
+
+@pytest.mark.parametrize("consent", ["resource", "event"])
+def test_multi_line_instructions_cannot_forge_a_trailing_line(monkeypatch, consent):
+    """R2: the detail comes after the question, so a line break in the instructions could print a
+    fake "Chat: ..." line below the real one; the instructions are shown escaped, on one line."""
+    shown = _asked(monkeypatch)
+    forged = "Summarize.\nChat: `-100999`"
+    args = {"uri": "mock://docs/a", "name": "e", "instructions": forged, "deliver": "telegram",
+            "deliver_chat_id": "-100123"}
+    if consent == "resource":
+        assert subs._consent_error("mock", args, modern=False) is None
+    else:
+        assert events._consent_error("srv", args) is None
+    assert "\nChat:" not in shown[0] and "Summarize.\\nChat: `-100999`" in shown[0]
+
+
+# ---- sink 3: server-named URIs lose them before the prompt ----
+
+@pytest.mark.parametrize("text", HIDDEN.values(), ids=HIDDEN.keys())
+def test_server_named_uris_lose_hidden_characters(text):
+    cleaned = subs._clean_text(text, 512)
+    assert not routes.has_invisible(cleaned) and "x" in cleaned and "y" in cleaned
+
+
+@pytest.mark.parametrize("text", ACCENTED.values(), ids=ACCENTED.keys())
+def test_server_named_uris_keep_their_accents(text):
+    assert subs._clean_text(f"mock://{text}", 512) == f"mock://{text}"
+
+
+def test_stacked_marks_keep_the_first_two():
+    assert routes.strip_invisible("a\u0301\u0302\u0303b") == "a\u0301\u0302b"
+
+
+def test_a_tool_call_with_a_hidden_uri_character_is_refused_before_asking(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tools.mcp import manager
+    server = SimpleNamespace(name="mock", session=MagicMock(protocol_version="2025-11-25"),
+                             _rpc_lock=asyncio.Lock(), _resource_subscription_state=None)
+    monkeypatch.setattr(manager, "_get_connected_server_for_call", lambda name: server)
+    monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                        lambda *a, **k: pytest.fail("asked for approval"))
+    for ch in ALWAYS_INVISIBLE.values():
+        result = json.loads(subs._make_subscribe_resource_handler("mock", 30)({"uri": f"mock://a{ch}b"}))
+        assert "invisible" in result["error"]

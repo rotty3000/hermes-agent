@@ -993,8 +993,12 @@ The server then gets three more utility tools:
 - `unsubscribe_event`: cancel a subscription
 
 `deliver` and `deliver_chat_id` are refused when they contain line breaks, control characters or
-invisible (format, bidi or tag) characters; `instructions` may span lines but is refused for the
-others. That way nothing in them can push the destination out of view in the approval or forge it.
+invisible characters; `instructions` may span lines but is refused for the others. Invisible means
+format, bidi and tag characters, variation selectors, the combining grapheme joiner, Hangul fillers,
+the braille blank, and combining marks with no visible character to carry them (at the start, after
+a space, or more than two on one character; accented text typed decomposed still passes). The
+approval shows the instructions on one line, line breaks escaped as `\n`. That way nothing in them
+can push the destination out of view in the approval or forge it.
 
 Each subscription is stored as a dynamic webhook route (`hermes webhook list` shows it) with its own
 `whsec_` signing secret; the grant and the replay cursor are kept beside it in
@@ -1040,7 +1044,7 @@ Servers whose capabilities declare `resources.subscribe` then get two more utili
   character escaped, e.g. `\xa0`), the instructions, the destination, and what the run receives.
 - `unsubscribe_resource`: stop watching it
 
-A URI with line breaks, control characters or invisible (format, bidi or tag) characters is refused.
+A URI with line breaks, control characters or invisible characters (as above) is refused.
 URIs the server names in its updates can't be refused, so those characters are removed from them
 before they reach the run's prompt.
 
@@ -1065,6 +1069,13 @@ subscription approved on a 2025-era connection covers its exact URI only, and st
 later connection is 2026-era (subscriptions stored before Hermes recorded the scope count as exact
 too): subscribe again on the 2026-era connection to widen it. If the server refuses a
 URI, `subscribe_resource` reports it and removes the subscription.
+
+:::note Upgrading
+Hermes versions before the scope was recorded forward sub-resource updates for every subscription on
+a 2026-era connection. While such a process (an older gateway, CLI or TUI) holds a server's
+subscriptions, exact-URI subscriptions still widen; update every Hermes process that connects to
+the server.
+:::
 
 Unlike [MCP Events](#mcp-events-experimental), the server never calls Hermes back, so no public URL
 is needed. Updates arrive over the MCP connection, and Hermes forwards each one, signed with the

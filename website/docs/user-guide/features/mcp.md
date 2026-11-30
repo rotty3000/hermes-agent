@@ -1049,9 +1049,12 @@ Servers whose capabilities declare `resources.subscribe` then get two more utili
   character escaped, e.g. `\xa0`), the instructions, the destination, and what the run receives.
 - `unsubscribe_resource`: stop watching it
 
-A URI with line breaks, control characters or invisible characters (as above) is refused.
+A URI with line breaks, control characters or invisible characters (as above), or longer than 2,048
+characters, is refused.
 URIs the server names in its updates can't be refused, so those characters are removed from them
-before they reach the run's prompt.
+before they reach the run's prompt. An update naming a URI longer than 2,048 characters can't belong
+to a subscription, so it is ignored; the first one per connection is logged as a warning, naming
+the subscription it would otherwise have matched.
 
 Each update starts a run whose prompt carries the URI and the resource's new content, re-read right
 after the notification (up to 16,000 characters of text, with a note when cut; binary parts are left

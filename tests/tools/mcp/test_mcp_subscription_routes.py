@@ -12,6 +12,7 @@ its accents decomposed (NFD), Hebrew points and cantillation, and Indic and Tibe
 """
 
 import asyncio
+import itertools
 import json
 
 import pytest
@@ -297,3 +298,18 @@ def test_a_wake_during_a_pass_ends_the_next_sleep():
             return loop.time() - started
 
     assert asyncio.run(scenario()) < 5
+
+
+def test_the_emoji_table_keeps_its_invariants():
+    """``_EMOJI_RANGES`` is generated data (see the comment on it): sorted, coalesced, non-overlapping
+    (``_is_emoji`` bisects it), without the keycap bases, and holding emoji from each block it covers
+    (quad task-5 review 4)."""
+    ranges = routes._EMOJI_RANGES
+    assert all(first <= last for first, last in ranges)
+    assert all(prev_last + 1 < first for (_, prev_last), (first, _) in itertools.pairwise(ranges))
+    assert routes._EMOJI_STARTS == tuple(first for first, _ in ranges)
+    assert not any(routes._is_emoji(base) for base in routes._KEYCAP_BASES)
+    for ch in "\u2764\U0001f600\U0001fae8\u00a9\U0001f1e6":
+        assert routes._is_emoji(ch), f"U+{ord(ch):04X}"
+    for ch in "a\u2765\U0001fae9\u00aa":
+        assert not routes._is_emoji(ch), f"U+{ord(ch):04X}"

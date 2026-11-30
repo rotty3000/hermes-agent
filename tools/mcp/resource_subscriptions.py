@@ -856,11 +856,17 @@ def handle_resource_updated(server, uri: str) -> None:
     state = _state(server)
     if len(uri) > _MAX_URI_CHARS:
         # Longer than any URI that can be subscribed, so none of ours: ignored before it is scanned
-        # (a hostile size would stall the event loop; quad2 QP-P1).
+        # (a hostile size would stall the event loop; quad2 QP-P1). Warned of once per session: a
+        # server sending them is broken or hostile, and the user's subscription misses its updates.
         if state is not None and not state.long_uri_noted:
             state.long_uri_noted = True
-            logger.debug("MCP server '%s': resource update for a URI longer than %d characters ignored "
-                         "(noted once per connection)", server.name, _MAX_URI_CHARS)
+            # The head is enough to find the subscription it would have matched (every one is shorter).
+            owner = _owning_uri(uri[:_MAX_URI_CHARS + 1], state.subscribed,
+                                subtree=state.subtree if state.modern else ())
+            under = (f"under subscription {_clean_text(owner, _MAX_NOTIFIED_URI_CHARS)}" if owner is not None
+                     else "under no subscription")
+            logger.warning("MCP server '%s': resource update for a URI longer than %d characters ignored (%s; "
+                           "noted once per connection)", server.name, _MAX_URI_CHARS, under)
         return
     owner = None
     if state is not None and state.lock.held:

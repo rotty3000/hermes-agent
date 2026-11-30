@@ -99,10 +99,12 @@ def test_cleaning_a_huge_server_named_text_only_scans_what_it_keeps():
     assert subs._clean_text("\u200b" * 600 + "tail", 10) == "…"
 
 
-def test_an_update_for_a_uri_past_the_uri_limit_is_ignored_and_logged_once(home, caplog):
+def test_an_update_for_a_uri_past_the_uri_limit_is_ignored_and_warned_once(home, caplog):
     """A notification naming a URI longer than _MAX_URI_CHARS (none can be subscribed) is dropped
-    before any scan of it, and noted once per session at debug level (quad2 QP-P1)."""
+    before any scan of it, and warned of once per session, naming the subscription it sits under
+    (found from its head only; quad2 QP-P1, quad task-5 review 3)."""
     huge = URI + "/" + "a" * 1_000_000
+    stranger = "other://x/" + "b" * 1_000_000
 
     async def scenario():
         server = fake_server()
@@ -111,6 +113,7 @@ def test_an_update_for_a_uri_past_the_uri_limit_is_ignored_and_logged_once(home,
             started = time.perf_counter()
             subs.handle_resource_updated(server, huge)
             subs.handle_resource_updated(server, huge)
+            subs.handle_resource_updated(server, stranger)
             assert time.perf_counter() - started < 0.05
             assert state.changed == {} and state.flushing == {}
         finally:
@@ -119,4 +122,23 @@ def test_an_update_for_a_uri_past_the_uri_limit_is_ignored_and_logged_once(home,
     with caplog.at_level(logging.DEBUG, logger="tools.mcp.client"):
         asyncio.run(scenario())
     noted = [r for r in caplog.records if "longer than" in r.getMessage()]
-    assert len(noted) == 1 and len(noted[0].getMessage()) < 1000
+    assert len(noted) == 1 and noted[0].levelno == logging.WARNING
+    assert URI in noted[0].getMessage() and len(noted[0].getMessage()) < 1000
+
+
+def test_a_uri_past_the_limit_matching_no_subscription_is_warned_without_one(home, caplog):
+    stranger = "other://x/" + "b" * 1_000_000
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subtree=(URI,))
+        try:
+            subs.handle_resource_updated(server, stranger)
+        finally:
+            state.lock.release()
+
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+    noted = [r for r in caplog.records if "longer than" in r.getMessage()]
+    assert len(noted) == 1 and "no subscription" in noted[0].getMessage()
+    assert len(noted[0].getMessage()) < 1000

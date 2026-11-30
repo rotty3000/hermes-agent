@@ -93,6 +93,11 @@ _KEYCAP = "\u20e3"
 # Every Emoji=Yes code point but the keycap bases, as (first, last) ranges: generated once from
 # Unicode emoji-data.txt for Emoji 15.1 (2023-02-01), the newest copy available offline here, so
 # the 2024 Emoji 16.0 additions are missing (a selector after one of those is hidden: fails closed).
+# To regenerate from a newer emoji-data.txt (https://www.unicode.org/Public/<version>/ucd/emoji/):
+# take every line whose property field is exactly ``Emoji`` (not Emoji_Presentation and the rest),
+# expand its ``XXXX`` or ``XXXX..YYYY`` code points, drop the keycap bases (``#*0-9``), sort, and
+# merge consecutive code points into (first, last) pairs; then update the version above. The
+# invariants are pinned by test_the_emoji_table_keeps_its_invariants.
 _EMOJI_RANGES = (
     (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122),
     (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B), (0x2328, 0x2328),

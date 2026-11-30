@@ -9,6 +9,7 @@ The integration tests drive the real SDK client against the stdio mocks in ``tes
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import http.server
@@ -532,18 +533,86 @@ def test_a_cancel_during_the_lock_acquire_does_not_keep_the_lock(home, monkeypat
         task = asyncio.create_task(subs.run_subscription_loop(server))
         await async_wait_until(entered.is_set, timeout=5)
         task.cancel()
+        # The thread finishes while the cancelled loop is ending: the loop waits for it (quad F3).
+        asyncio.get_running_loop().call_later(0.2, may_finish.set)
         await asyncio.gather(task, return_exceptions=True)
-        may_finish.set()
-        await async_wait_until(finished.is_set, timeout=5)
         monkeypatch.setattr(subs._pm_fs, "lock_fd", real_lock_fd)
+        assert finished.is_set()
         probe = subs._HolderLock("mock")
         try:
-            # The thread's result is handled on the loop after it returns: poll, not one shot.
-            await async_wait_until(lambda: probe.try_acquire(), timeout=5)
+            assert probe.try_acquire()  # free the moment the loop task is done, no polling
         finally:
             probe.release()
 
     asyncio.run(scenario())
+
+
+def test_a_seen_write_delayed_past_the_release_does_not_land(home):
+    """A seen.json write still queued when the lock is let go (another process may hold it by now)
+    is dropped: only the holder writes it (quad F4)."""
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(executor)
+        busy = threading.Event()
+        blocker = loop.run_in_executor(None, busy.wait, 10)  # the write queues behind this
+        state = subs._SessionState("mock", modern=False)
+        assert state.lock.try_acquire()
+        state.seen = {URI: "digest"}
+        write = asyncio.create_task(subs._save_seen(state))
+        await async_wait_until(lambda: state.seen_writing is not None, timeout=5)  # queued
+        state.lock.release()
+        busy.set()
+        await blocker
+        await write
+
+    asyncio.run(scenario())
+    assert not subs._HolderLock("mock").seen_path.exists()
+
+
+def test_the_loop_lets_go_of_the_lock_only_after_an_in_flight_seen_write(home, monkeypatch):
+    """A session ending while a seen.json write is under way: the lock is released once it is done
+    (bounded), so no write lands after another process may have taken over (quad F4)."""
+    real_write = subs.atomic_json_write
+    entered, may_finish = threading.Event(), threading.Event()
+    held_at_end: list[bool] = []
+
+    async def no_pass(server, state):
+        return None
+    monkeypatch.setattr(subs, "_reconcile", no_pass)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task = asyncio.create_task(subs.run_subscription_loop(server))
+        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        assert state is not None
+
+        def slow_write(path, data, **kwargs):
+            entered.set()
+            may_finish.wait(10)
+            real_write(path, data, **kwargs)
+            held_at_end.append(state.lock.held)
+        monkeypatch.setattr(subs, "atomic_json_write", slow_write)
+        state.seen = {URI: "digest"}
+        writer = asyncio.create_task(subs._save_seen(state))
+        await async_wait_until(entered.is_set, timeout=5)
+        task.cancel()
+        for _ in range(10):  # let the cancelled loop reach its teardown while the write is under way
+            await asyncio.sleep(0)
+        may_finish.set()
+        await asyncio.gather(task, writer, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert held_at_end == [True]
+    assert json.loads(subs._HolderLock("mock").seen_path.read_text()) == {URI: "digest"}
+
+
+def _held_state(server):
+    """The loop's state once it holds the lock, else None."""
+    state = subs._state(server)
+    return state if state is not None and state.lock.held else None
 
 
 def test_an_unwritable_home_reads_as_not_acquired(home, monkeypatch):
@@ -900,8 +969,8 @@ async def holding_loop(server):
     the listen streams itself and the loop's own teardown is what ends them."""
     task = asyncio.create_task(subs.run_subscription_loop(server))
     try:
-        state = await async_wait_until(lambda: (s := subs._state(server)) is not None and s.lock.held and s,
-                                       timeout=5)
+        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        assert state is not None
         yield state
     finally:
         task.cancel()

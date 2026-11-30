@@ -85,6 +85,8 @@ _RPC_TIMEOUT_S = 30.0
 # holder re-reads the routes file for subscriptions made by another process.
 _LEADER_RETRY_S = 15.0
 _ROUTE_POLL_S = 10.0
+# How long a session's teardown waits for a lock thread or a seen.json write still under way.
+_TEARDOWN_WAIT_S = 2.0
 # How long subscribe_resource waits for a 2026-07-28 listen stream to confirm a new URI.
 _LISTEN_CONFIRM_S = 10.0
 # A listen stream that keeps failing to open for the same set of URIs is retried after this, doubling
@@ -242,6 +244,8 @@ class _HolderLock:
         # Written only by the holder: what each subscribed URI held when last forwarded (catch-up).
         self.seen_path = self.path.with_suffix(".seen.json")
         self._fd: Optional[int] = None
+        # An acquire whose caller was cancelled while its thread was taking the lock (quad F3).
+        self._abandoned: Optional[asyncio.Future] = None
 
     @property
     def held(self) -> bool:
@@ -258,7 +262,8 @@ class _HolderLock:
     async def acquire(self) -> bool:
         """:meth:`try_acquire` in a thread, safe to cancel: a cancel while the thread is taking the
         lock lets go of whatever it took once it finishes, instead of leaving a descriptor that
-        holds the lock for the life of the process with no one to close it (quad I3)."""
+        holds the lock for the life of the process with no one to close it (quad I3). :meth:`settle`
+        waits for that."""
         if self._fd is not None:
             return True
         attempt = asyncio.ensure_future(asyncio.to_thread(self._open_locked))
@@ -266,12 +271,21 @@ class _HolderLock:
             fd = await asyncio.shield(attempt)
         except asyncio.CancelledError:
             attempt.add_done_callback(_close_taken)
+            self._abandoned = attempt
             raise
         if self._fd is not None:  # a concurrent try_acquire took it meanwhile; keep that one
             _close_fd(fd)
             return True
         self._fd = fd
         return fd is not None
+
+    async def settle(self, timeout: float) -> None:
+        """Wait (up to *timeout*) for a cancelled :meth:`acquire`'s thread to finish and let go of what
+        it took, so the lock is free once the session that was taking it has ended (quad F3)."""
+        attempt, self._abandoned = self._abandoned, None
+        if attempt is not None and not attempt.done():
+            # _close_taken was added first, so it has run by the time this wait returns.
+            await asyncio.wait([attempt], timeout=timeout)
 
     def _open_locked(self) -> Optional[int]:
         try:
@@ -332,6 +346,9 @@ class _SessionState:
         # forward is that comparison, not an update the server sent.
         self.seen: dict[str, str] = {}
         self.seen_write = asyncio.Lock()
+        # The seen.json write under way in a thread, which a cancel of its caller does not stop: the
+        # loop waits for it before letting go of the lock (quad F4).
+        self.seen_writing: Optional[asyncio.Future] = None
         self.catch_up: set[str] = set()
         # 2026-07-28 sessions: the newest listen stream, the URIs it was opened for, and the URIs the
         # server refused on the last stream.
@@ -566,6 +583,10 @@ async def run_subscription_loop(server) -> None:
             await waker.sleep(delay)
     finally:
         await _end_streams([*state.flushing.values(), *state.streams])
+        # Neither a lock thread nor a seen.json write may outlive the session's hold on the lock.
+        await state.lock.settle(_TEARDOWN_WAIT_S)
+        if state.seen_writing is not None and not state.seen_writing.done():
+            await asyncio.wait([state.seen_writing], timeout=_TEARDOWN_WAIT_S)
         state.lock.release()
         if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
             server._resource_subscription_state = None
@@ -722,10 +743,26 @@ async def _save_seen(state: _SessionState) -> None:
     # One write at a time, each of the latest snapshot: a slow earlier write can't land last.
     async with state.seen_write:
         snapshot = dict(state.seen)
+        write = asyncio.ensure_future(asyncio.to_thread(_write_seen, state.lock, snapshot))
+        write.add_done_callback(_consume)  # its caller may be cancelled before it ends
+        state.seen_writing = write
         try:
-            await asyncio.to_thread(atomic_json_write, state.lock.seen_path, snapshot, mode=0o600)
+            await asyncio.shield(write)
         except OSError as exc:  # a read-only or full home: catch-up falls back to this session's memory
             logger.debug("MCP resource subscriptions: could not record %s: %s", state.lock.seen_path, exc)
+
+
+def _write_seen(lock: _HolderLock, snapshot: dict) -> None:
+    """Write seen.json, in the writing thread, only while *lock* is still held: a write that queued
+    until after the lock was let go would overwrite what a process that took over since recorded
+    (quad F4). The loop waits for a write under way before letting go."""
+    if lock.held:
+        atomic_json_write(lock.seen_path, snapshot, mode=0o600)
+
+
+def _consume(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 async def _read_content(server, uri: str) -> tuple[str, str]:

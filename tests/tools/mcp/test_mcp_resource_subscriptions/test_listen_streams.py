@@ -397,3 +397,57 @@ def test_an_sdk_without_subscriptions_reads_as_absent(monkeypatch):
     assert subs._subscription_sdk("listen") is None
     from tools.mcp import errors
     assert errors.mcp_error_type() is MCPError
+
+
+def test_no_more_than_two_streams_open_at_once(home, fake_listen):
+    """While two streams are still opening, a further changed set waits for a later pass instead of
+    opening a third (quad2 QP-P3)."""
+    C = "mock://docs/c"
+
+    async def scenario():
+        fake = fake_listen(STUCK, STUCK)
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await subs._reconcile_listen(server, state, frozenset({A}))
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: len(fake.opened) == 2, timeout=5)
+            await subs._reconcile_listen(server, state, frozenset({A, B, C}))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert len(fake.opened) == 2 and len(state.streams) == 2
+            assert state.listening_for == frozenset({A, B})  # so the next pass tries the newest set again
+        finally:
+            await _cancel_streams(fake)
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_a_due_rejected_uri_keeps_its_timestamp_through_a_backoff(home, fake_listen):
+    """A rejected URI that comes due while the set is backing off stays rejected, with when it was,
+    until a pass actually offers it again: it is neither lost from the retry nor offered sooner than
+    _LISTEN_BACKOFF_MAX_S after its rejection (quad2 QP-P4)."""
+    fake = fake_listen()
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            rejected_at = time.monotonic() - subs._LISTEN_BACKOFF_MAX_S - 1
+            state.rejected[B] = rejected_at
+            state.listen_failed_for, state.listen_retry_at = frozenset({A, B}), time.monotonic() + 60
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            assert state.rejected == {B: rejected_at} and fake.opened == [frozenset({A})]
+            state.listen_retry_at = 0.0  # the backoff has passed
+            await _open(server, state, {A, B})
+            assert fake.opened[-1] == frozenset({A, B}) and B not in state.rejected
+            state.rejected[B] = time.monotonic() - subs._LISTEN_BACKOFF_MAX_S + 5  # not yet due
+            await _open(server, state, {A, B})
+            assert fake.opened[-1] == frozenset({A, B}) and len(fake.opened) == 2
+        finally:
+            await _cancel_streams(fake)
+            state.lock.release()
+
+    asyncio.run(scenario())

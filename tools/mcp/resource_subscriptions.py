@@ -71,6 +71,9 @@ logger = logging.getLogger("tools.mcp.client")
 _MAX_URI_CHARS = 2048
 # How much of a URI the server names in a notification reaches the prompt.
 _MAX_NOTIFIED_URI_CHARS = 512
+# How far past its limit a server's text is scanned when cleaned (``_clean_text``): room for a
+# combining run cut at the limit (``_routes.MAX_COMBINING_MARKS``) to be judged whole.
+_CLEAN_MARGIN = 64
 # How many distinct changed sub-resource URIs one subscription keeps while an update is pending; any
 # beyond are only counted (a 2026-07-28 server can report a storm of them). The subscribed URI itself
 # is always kept.
@@ -96,6 +99,8 @@ _TEARDOWN_BUDGET_S = 3.5
 _RELEASE_WRITE_WAIT_S = 1.0
 # How long a stream that was replaced, or that a failed open falls back from, is waited for to end.
 _STREAM_END_WAIT_S = 2.0
+# How many listen streams may be opening (not yet acknowledged) at once (quad2 QP-P3).
+_MAX_PENDING_STREAMS = 2
 # How long subscribe_resource waits for a 2026-07-28 listen stream to confirm a new URI.
 _LISTEN_CONFIRM_S = 10.0
 # A listen stream that keeps failing to open for the same set of URIs is retried after this, doubling
@@ -152,10 +157,12 @@ def _owning_uri(uri: str, subscribed, *, subtree) -> Optional[str]:
 def _clean_text(text: str, limit: int) -> str:
     """One line of text for the prompt, from a server-named URI: invisible characters (format, bidi and
     tag characters, ``_routes.strip_invisible``) are dropped, and control and line/paragraph separator
-    characters become spaces."""
+    characters become spaces. Only the head that can reach *limit* is scanned (a server's text has no
+    size cap; quad2 QP-P1); the margin lets a combining run cut at the limit be judged whole."""
+    head = text[:limit + _CLEAN_MARGIN]
     cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch
-                      for ch in _routes.strip_invisible(text))
-    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+                      for ch in _routes.strip_invisible(head))
+    return cleaned if len(cleaned) <= limit and len(head) == len(text) else cleaned[:limit] + "…"
 
 
 def _fenced(text: str) -> str:
@@ -393,6 +400,8 @@ class _SessionState:
         self.listen_failed_for: Optional[frozenset[str]] = None
         self.listen_failures = 0
         self.listen_retry_at = 0.0
+        # Whether an update naming a URI past _MAX_URI_CHARS was noted this session (quad2 QP-P1).
+        self.long_uri_noted = False
 
 
 def _state(server) -> Optional[_SessionState]:
@@ -445,21 +454,28 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
 
     Streams can overlap (the set changes again while the last change's stream is still opening): the
     newest one answers for every older one still open, ending them all once it is acknowledged. If
-    it fails before that, the newest acknowledged stream stays in charge and the others end."""
+    it fails before that, the newest acknowledged stream stays in charge and the others end. At most
+    _MAX_PENDING_STREAMS are opening at once; a further changed set waits for a later pass (quad2 QP-P3)."""
     now = time.monotonic()
     retry = {uri for uri, at in state.rejected.items() if uri in desired and now - at >= _LISTEN_BACKOFF_MAX_S}
-    state.rejected = {uri: at for uri, at in state.rejected.items() if uri in desired and uri not in retry}
+    state.rejected = {uri: at for uri, at in state.rejected.items() if uri in desired}
     alive = state.listen_task is not None and not state.listen_task.done()
     if alive and state.listening_for == desired and not retry:
         return
-    opening = desired - set(state.rejected)
+    opening = desired - (set(state.rejected) - retry)
     if not opening:
         state.listen_task, state.listening_for, state.subscribed = None, desired if desired else None, set()
         state.refused = set(state.rejected)
         _report_lingering(server, await _end_streams(list(state.streams), _STREAM_END_WAIT_S))
         return
-    if desired == state.listen_failed_for and time.monotonic() < state.listen_retry_at:
+    if desired == state.listen_failed_for and now < state.listen_retry_at:
         return  # backing off; whatever stream is open keeps delivering meanwhile
+    if sum(1 for uris in state.streams.values() if uris is None) >= _MAX_PENDING_STREAMS:
+        return  # listening_for still names the last set opened, so the next pass tries this one again
+    # Only now that they are offered again do the due rejections go (quad2 QP-P4): a pass that
+    # backs off above keeps their timestamps, so the retry is neither lost nor brought forward.
+    for uri in retry:
+        del state.rejected[uri]
     state.listening_for = desired
     task = asyncio.create_task(_listen(server, state, desired, opening))
     state.streams[task] = None
@@ -712,6 +728,14 @@ def handle_resource_updated(server, uri: str) -> None:
     for that subscription. Runs on the session's receive path, so reading and POSTing happen in the
     forwarding task, never inline."""
     state = _state(server)
+    if len(uri) > _MAX_URI_CHARS:
+        # Longer than any URI that can be subscribed, so none of ours: ignored before it is scanned
+        # (a hostile size would stall the event loop; quad2 QP-P1).
+        if state is not None and not state.long_uri_noted:
+            state.long_uri_noted = True
+            logger.debug("MCP server '%s': resource update for a URI longer than %d characters ignored "
+                         "(noted once per connection)", server.name, _MAX_URI_CHARS)
+        return
     owner = None
     if state is not None and state.lock.held:
         # Only a 2026-07-28 session reports sub-resources, and only subtree-scoped routes take them.

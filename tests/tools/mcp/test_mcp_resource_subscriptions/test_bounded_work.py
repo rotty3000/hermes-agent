@@ -1,7 +1,9 @@
 """Bounded work per update (quad P1, P2)."""
 
 import asyncio
+import logging
 import threading
+import time
 
 from tests.tools.mcp.test_mcp_resource_subscriptions.support import (
     URI,
@@ -84,3 +86,37 @@ def test_the_route_url_is_resolved_off_the_event_loop(monkeypatch):
 
     assert asyncio.run(scenario()) is False
     assert url_thread and url_thread != loop_thread
+
+
+def test_cleaning_a_huge_server_named_text_only_scans_what_it_keeps():
+    """Only the part of the text that can reach the limit is scanned (quad2 QP-P1)."""
+    huge = "file:///" + "a\u0301" * 500_000
+    started = time.perf_counter()
+    cleaned = subs._clean_text(huge, subs._MAX_NOTIFIED_URI_CHARS)
+    assert time.perf_counter() - started < 0.05
+    assert len(cleaned) == subs._MAX_NOTIFIED_URI_CHARS + 1 and cleaned.endswith("…")
+    # Invisible characters that are dropped do not hide that the text was cut.
+    assert subs._clean_text("\u200b" * 600 + "tail", 10) == "…"
+
+
+def test_an_update_for_a_uri_past_the_uri_limit_is_ignored_and_logged_once(home, caplog):
+    """A notification naming a URI longer than _MAX_URI_CHARS (none can be subscribed) is dropped
+    before any scan of it, and noted once per session at debug level (quad2 QP-P1)."""
+    huge = URI + "/" + "a" * 1_000_000
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subtree=(URI,))
+        try:
+            started = time.perf_counter()
+            subs.handle_resource_updated(server, huge)
+            subs.handle_resource_updated(server, huge)
+            assert time.perf_counter() - started < 0.05
+            assert state.changed == {} and state.flushing == {}
+        finally:
+            state.lock.release()
+
+    with caplog.at_level(logging.DEBUG, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+    noted = [r for r in caplog.records if "longer than" in r.getMessage()]
+    assert len(noted) == 1 and len(noted[0].getMessage()) < 1000

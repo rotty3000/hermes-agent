@@ -615,6 +615,129 @@ def _held_state(server):
     return state if state is not None and state.lock.held else None
 
 
+async def _ignore_cancels(until: asyncio.Event, cancelled: asyncio.Event | None = None) -> None:
+    """Runs until *until* is set, swallowing every cancel meanwhile (setting *cancelled* on each), as
+    a stream whose close hangs on a dead peer can."""
+    while not until.is_set():
+        try:
+            await until.wait()
+        except asyncio.CancelledError:
+            if cancelled is not None:
+                cancelled.set()
+
+
+def _lock_is_free() -> bool:
+    probe = subs._HolderLock("mock")
+    try:
+        return probe.try_acquire()
+    finally:
+        probe.release()
+
+
+@pytest.mark.parametrize("held_by", ["flushing", "streams"])
+def test_a_second_cancel_during_the_teardown_still_lets_go_of_the_lock(home, monkeypatch, held_by):
+    """The loop is cancelled, and cancelled again while its teardown waits on a task slow to end (loop
+    shutdown cancelling every task): the lock is still let go, not kept for the life of the process
+    (quad2 QI-D1)."""
+    monkeypatch.setattr(subs, "_TEARDOWN_BUDGET_S", 0.5)
+
+    async def scenario():
+        unstick, cancelled = asyncio.Event(), asyncio.Event()
+        stubborn = asyncio.create_task(_ignore_cancels(unstick, cancelled))
+
+        async def reconcile(server, state):
+            if held_by == "flushing":
+                state.flushing.setdefault(URI, stubborn)
+            else:
+                state.streams.setdefault(stubborn, frozenset({URI}))
+        monkeypatch.setattr(subs, "_reconcile", reconcile)
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task = asyncio.create_task(subs.run_subscription_loop(server))
+        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        await async_wait_until(lambda: state.flushing or state.streams, timeout=5)
+        task.cancel()
+        await cancelled.wait()  # the teardown is ending the stubborn task
+        task.cancel()
+        await asyncio.wait([task], timeout=5)
+        try:
+            assert task.done() and task.cancelled()  # the second cancel is passed on once the lock is let go
+            assert not state.lock.held and _lock_is_free()
+            assert subs._state(server) is None
+        finally:
+            unstick.set()
+            await stubborn
+
+    asyncio.run(scenario())
+
+
+def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budget(home, monkeypatch, caplog):
+    """A listen stream whose close hangs: the teardown gives up on it at the budget, lets go of the
+    lock, and the next session's loop takes the lock at once, not one _LEADER_RETRY_S later
+    (quad2 QI-D2, QP-P2)."""
+    from tools.mcp import connection
+    assert subs._TEARDOWN_BUDGET_S + subs._RELEASE_WRITE_WAIT_S < connection._SESSION_TASK_STOP_S
+    monkeypatch.setattr(subs, "_TEARDOWN_BUDGET_S", 0.5)
+    monkeypatch.setattr(subs, "_LEADER_RETRY_S", 30.0)
+
+    async def scenario():
+        unstick = asyncio.Event()
+        stubborn = asyncio.create_task(_ignore_cancels(unstick))
+
+        async def reconcile(server, state):
+            if stubborn not in tracked:  # the first session's stream only
+                tracked.append(stubborn)
+                state.streams[stubborn] = frozenset({URI})
+        tracked: list = []
+        monkeypatch.setattr(subs, "_reconcile", reconcile)
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task = asyncio.create_task(subs.run_subscription_loop(server))
+        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        await async_wait_until(lambda: state.streams, timeout=5)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        task.cancel()
+        await asyncio.wait([task], timeout=5)
+        took = loop.time() - started
+        try:
+            assert task.done(), "the teardown waited on the stream past the transport's cap"
+            assert took < subs._TEARDOWN_BUDGET_S + 1.0 and not stubborn.done()
+            assert not state.lock.held
+            following = asyncio.create_task(subs.run_subscription_loop(server))
+            await async_wait_until(lambda: _held_state(server), timeout=5)
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
+        finally:
+            unstick.set()
+            await stubborn
+
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+    lingering = [r for r in caplog.records if "left to end on their own" in r.getMessage()]
+    assert len(lingering) == 1
+
+
+def test_a_seen_write_under_way_holds_off_the_release(home, monkeypatch):
+    """The held check and the seen.json write are one step: a release that comes between them waits
+    for the write, so no write lands after the lock was let go (quad2 QI-D5)."""
+    real_write = subs.atomic_json_write
+    released_first: list[bool] = []
+    lock = subs._HolderLock("mock")
+    assert lock.try_acquire()
+
+    def write_racing_a_release(path, data, **kwargs):
+        releasing = threading.Thread(target=lock.release)
+        releasing.start()
+        releasing.join(0.3)  # the release, from another thread, lands between the check and the write
+        released_first.append(not releasing.is_alive())
+        real_write(path, data, **kwargs)
+        releasing.join()
+    monkeypatch.setattr(subs, "atomic_json_write", write_racing_a_release)
+    subs._write_seen(lock, {URI: "digest"})
+    assert released_first == [False] and not lock.held
+
+
 def test_an_unwritable_home_reads_as_not_acquired(home, monkeypatch):
     def refuse(*args, **kwargs):
         raise PermissionError("read-only home")
@@ -774,6 +897,8 @@ class FakeListen:
     def __init__(self, *outcomes):
         self.outcomes, self.opened, self.open_now = list(outcomes), [], set()
         self.streams: dict[frozenset, _FakeStream] = {}  # the last stream opened per URI set
+        # STUCK opens and stuck closes (``_FakeStream.stuck``) ignore cancels until this is set.
+        self.unstick = asyncio.Event()
 
     def __call__(self, session, *, resource_subscriptions):
         stream = _FakeStream(self, frozenset(resource_subscriptions))
@@ -789,6 +914,7 @@ class _FakeStream:
         self.fake, self.uris = fake, uris
         self.honored = SimpleNamespace(resource_subscriptions=sorted(uris))
         self.lost = asyncio.Event()
+        self.stuck = False  # its close ignores cancels until fake.unstick is set
 
     def lose(self):
         self.lost.set()
@@ -796,6 +922,9 @@ class _FakeStream:
     async def __aenter__(self):
         self.fake.opened.append(self.uris)
         outcome = self.fake.outcomes.pop(0) if self.fake.outcomes else "ok"
+        if outcome is STUCK:
+            await _ignore_cancels(self.fake.unstick)
+            raise asyncio.CancelledError
         if isinstance(outcome, asyncio.Future):
             outcome = await outcome
         if isinstance(outcome, BaseException):
@@ -804,6 +933,8 @@ class _FakeStream:
         return self
 
     async def __aexit__(self, *exc):
+        if self.stuck:
+            await _ignore_cancels(self.fake.unstick)
         self.fake.open_now.discard(self.uris)
 
     def __aiter__(self):
@@ -825,6 +956,7 @@ def fake_listen(monkeypatch):
 
 
 A, B = "mock://docs/a", "mock://docs/b"
+STUCK = object()  # a FakeListen outcome: the open hangs, ignoring cancels, until fake.unstick is set
 
 
 async def _open(server, state, desired):
@@ -1119,6 +1251,91 @@ def test_a_replacement_acked_after_the_old_stream_was_lost_catches_up_every_uri(
         finally:
             for task in _streams_alive():
                 task.cancel()
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+async def _cancel_streams(fake):
+    fake.unstick.set()
+    tasks = _streams_alive()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_a_replaced_stream_slow_to_end_does_not_hold_up_its_replacement(home, fake_listen, monkeypatch, caplog):
+    """The acknowledged replacement takes charge (its URIs subscribed, caught up) before it ends the
+    stream it replaces, and waits for that one only up to _STREAM_END_WAIT_S (quad2 QP-P2)."""
+    monkeypatch.setattr(subs, "_STREAM_END_WAIT_S", 0.2)
+    fake = fake_listen()
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            fake.streams[frozenset({A})].stuck = True
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: state.subscribed == {A, B}, timeout=5)
+            await async_wait_until(lambda: any("left to end on their own" in r.getMessage()
+                                               for r in caplog.records), timeout=5)
+            assert state.listen_task in _streams_alive() and state.streams[state.listen_task] == {A, B}
+        finally:
+            await _cancel_streams(fake)
+            state.lock.release()
+
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+
+
+def test_a_failed_open_does_not_wait_on_a_stream_slow_to_end(home, fake_listen, monkeypatch):
+    """A acknowledged, B stuck opening, C fails to open: A stays in charge and B is ended, waited for
+    only up to _STREAM_END_WAIT_S (quad2 QP-P2)."""
+    monkeypatch.setattr(subs, "_STREAM_END_WAIT_S", 0.2)
+    C = "mock://docs/c"
+
+    async def scenario():
+        fake = fake_listen("ok", STUCK, MCPError(-32603, "boom"))
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            first = state.listen_task
+            await subs._reconcile_listen(server, state, frozenset({A, B}))
+            await async_wait_until(lambda: len(fake.opened) == 2, timeout=5)
+            await subs._reconcile_listen(server, state, frozenset({A, B, C}))
+            failed = state.listen_task
+            assert failed is not None
+            await asyncio.wait([failed], timeout=5)
+            assert failed.done(), "the failed open waited on the stuck one"
+            assert state.listen_task is first and state.subscribed == {A}
+        finally:
+            await _cancel_streams(fake)
+            state.lock.release()
+
+    asyncio.run(scenario())
+
+
+def test_ending_every_stream_when_every_uri_is_rejected_is_bounded(home, fake_listen, monkeypatch):
+    """With no URI left to open, every stream ends, each waited for only up to _STREAM_END_WAIT_S
+    (quad2 QP-P2)."""
+    monkeypatch.setattr(subs, "_STREAM_END_WAIT_S", 0.2)
+    fake = fake_listen()
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await _open(server, state, {A})
+            fake.streams[frozenset({A})].stuck = True
+            state.rejected[B] = time.monotonic()  # A's route went away, and B is all that is left, rejected
+            reconcile = asyncio.create_task(subs._reconcile_listen(server, state, frozenset({B})))
+            await asyncio.wait([reconcile], timeout=5)
+            assert reconcile.done(), "ending the stuck stream was not bounded"
+            assert state.listen_task is None and state.subscribed == set() and state.refused == {B}
+        finally:
+            await _cancel_streams(fake)
             state.lock.release()
 
     asyncio.run(scenario())

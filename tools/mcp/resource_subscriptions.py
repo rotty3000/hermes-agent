@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -86,8 +87,15 @@ _RPC_TIMEOUT_S = 30.0
 # holder re-reads the routes file for subscriptions made by another process.
 _LEADER_RETRY_S = 15.0
 _ROUTE_POLL_S = 10.0
-# How long a session's teardown waits for a lock thread or a seen.json write still under way.
-_TEARDOWN_WAIT_S = 2.0
+# A session's whole teardown (ending its streams and forwards, then waiting for a lock thread and a
+# seen.json write still under way) shares this one budget; anything still running at its end is
+# left to finish on its own. With the release's wait for a write (_RELEASE_WRITE_WAIT_S) it stays
+# below the session teardown's wait for its tasks (``connection._stop_session_tasks``, 5 s), so the lock is
+# free before the next session's loop asks for it.
+_TEARDOWN_BUDGET_S = 3.5
+_RELEASE_WRITE_WAIT_S = 1.0
+# How long a stream that was replaced, or that a failed open falls back from, is waited for to end.
+_STREAM_END_WAIT_S = 2.0
 # How long subscribe_resource waits for a 2026-07-28 listen stream to confirm a new URI.
 _LISTEN_CONFIRM_S = 10.0
 # A listen stream that keeps failing to open for the same set of URIs is retried after this, doubling
@@ -247,6 +255,9 @@ class _HolderLock:
         self._fd: Optional[int] = None
         # An acquire whose caller was cancelled while its thread was taking the lock (quad F3).
         self._abandoned: Optional[asyncio.Future] = None
+        # Held while seen.json is checked and written (``_write_seen``) and while the lock is let go,
+        # so a write never lands after the release (quad2 QI-D5).
+        self.writing = threading.Lock()
 
     @property
     def held(self) -> bool:
@@ -280,13 +291,15 @@ class _HolderLock:
         self._fd = fd
         return fd is not None
 
-    async def settle(self, timeout: float) -> None:
+    async def settle(self, timeout: float) -> bool:
         """Wait (up to *timeout*) for a cancelled :meth:`acquire`'s thread to finish and let go of what
-        it took, so the lock is free once the session that was taking it has ended (quad F3)."""
+        it took, so the lock is free once the session that was taking it has ended (quad F3). False
+        when the thread is still running (it lets go once it ends)."""
         attempt, self._abandoned = self._abandoned, None
         if attempt is not None and not attempt.done():
             # _close_taken was added first, so it has run by the time this wait returns.
             await asyncio.wait([attempt], timeout=timeout)
+        return attempt is None or attempt.done()
 
     def _open_locked(self) -> Optional[int]:
         try:
@@ -298,7 +311,17 @@ class _HolderLock:
             return None
 
     def release(self) -> None:
-        fd, self._fd = self._fd, None
+        """Let go of the lock, once a seen.json write under way has ended (bounded: a write stuck
+        past _RELEASE_WRITE_WAIT_S is let land, as the lock must not be kept for it)."""
+        writing_done = self.writing.acquire(timeout=_RELEASE_WRITE_WAIT_S)
+        try:
+            fd, self._fd = self._fd, None
+        finally:
+            if writing_done:
+                self.writing.release()
+        if not writing_done:
+            logger.warning("MCP resource subscriptions: a write of %s still under way after %.0fs; letting go "
+                           "of the lock anyway", self.seen_path, _RELEASE_WRITE_WAIT_S)
         _close_fd(fd)
 
 
@@ -433,7 +456,7 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     if not opening:
         state.listen_task, state.listening_for, state.subscribed = None, desired if desired else None, set()
         state.refused = set(state.rejected)
-        await _end_streams(list(state.streams))
+        _report_lingering(server, await _end_streams(list(state.streams), _STREAM_END_WAIT_S))
         return
     if desired == state.listen_failed_for and time.monotonic() < state.listen_retry_at:
         return  # backing off; whatever stream is open keeps delivering meanwhile
@@ -444,10 +467,24 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     state.listen_task = task
 
 
-async def _end_streams(tasks: list[asyncio.Task]) -> None:
+async def _end_streams(tasks: list[asyncio.Task], timeout: float) -> int:
+    """Cancel *tasks* and wait up to *timeout* for them to end. Returns how many are still running:
+    those are left to end on their own (a stream whose close hangs on a dead peer must not hold up
+    its replacement, the loop, or the session's teardown; quad2 QP-P2)."""
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    if not tasks:
+        return 0
+    done, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in [*done, *pending]:  # retrieved, so a failure at its end is not reported as never retrieved
+        task.add_done_callback(_consume)
+    return len(pending)
+
+
+def _report_lingering(server, lingering: int) -> None:
+    if lingering:
+        logger.warning("MCP server '%s': %d resource subscription task(s) did not end in time; left to end on "
+                       "their own", server.name, lingering)
 
 
 def _older_streams(state: _SessionState, me: asyncio.Task) -> list[asyncio.Task]:
@@ -459,6 +496,12 @@ def _older_streams(state: _SessionState, me: asyncio.Task) -> list[asyncio.Task]
         if not task.done():
             older.append(task)
     return older
+
+
+def _newer_streams(state: _SessionState, me: asyncio.Task) -> list[asyncio.Task]:
+    """The stream tasks opened after *me* that have not ended (none when *me* is not tracked)."""
+    tasks = list(state.streams)
+    return [t for t in tasks[tasks.index(me) + 1:] if not t.done()] if me in state.streams else []
 
 
 def _newest_acknowledged(state: _SessionState, tasks: list[asyncio.Task]) -> Optional[asyncio.Task]:
@@ -482,14 +525,15 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             # every honored URI had a gap, so every one is (re)established (quad F2).
             in_charge = _newest_acknowledged(state, older)
             state.streams[me] = desired
-            await _end_streams(older)
             # What the replaced stream already carried never stopped; the rest is (re)established.
             established = honored if in_charge is None else honored - state.subscribed
+            # In charge before the older streams end, so one slow to close holds nothing up (quad2 QP-P2).
             state.subscribed, state.refused = honored, set(desired - honored)
             _catch_up(server, state, sorted(established))
             state.listen_failures, state.listen_failed_for = 0, None
             logger.info("MCP server '%s': listening for updates to %d resource(s)", server.name, len(honored))
             _report_refused(server, state, state.refused, honored)
+            _report_lingering(server, await _end_streams(older, _STREAM_END_WAIT_S))
             async for event in subscription:
                 if isinstance(event, ResourceUpdated):
                     handle_resource_updated(server, event.uri)
@@ -502,19 +546,23 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             state.rejected.update(dict.fromkeys(named, now))
             _report_refused(server, state, named, frozenset(), detail=exc)
             # Not a failure of the set: the next loop pass (within _ROUTE_POLL_S) opens the rest.
-            await _fall_back(state, me)
+            await _fall_back(server, state, me)
             return
         logger.warning("MCP server '%s': subscriptions/listen failed: %s", server.name, exc)
     except Exception:  # anything else: the next pass re-opens the stream, so log it and end here
         logger.warning("MCP server '%s': resource listen stream failed", server.name, exc_info=True)
     if not acknowledged:
         _back_off(server, state, desired)
-        await _fall_back(state, me)
+        await _fall_back(server, state, me)
         return
-    # Ended without being replaced (a replacement acknowledged first would have cancelled it), so
-    # nothing delivers its URIs now: forget it. The next pass (after its normal wait) re-opens it, or
-    # a replacement still opening catches every URI up once acknowledged.
+    # Ended without being replaced, so nothing delivers its URIs now: forget it. The next pass (after
+    # its normal wait) re-opens it, or a replacement still opening catches every URI up once
+    # acknowledged. One that a newer acknowledged stream replaced (it was slow to end, so it got
+    # here after all) leaves that stream's state alone.
+    replaced = any(state.streams.get(task) is not None for task in _newer_streams(state, me))
     state.streams.pop(me, None)
+    if replaced:
+        return
     state.subscribed = set()
     if state.listen_task is me:
         state.listen_task, state.listening_for = None, None
@@ -558,9 +606,9 @@ def _rejected_uris(exc: BaseException, uris: frozenset[str]) -> set[str]:
     return {uri for uri in uris if uri in named or uri in words}
 
 
-async def _fall_back(state: _SessionState, me: asyncio.Task) -> None:
+async def _fall_back(server, state: _SessionState, me: asyncio.Task) -> None:
     """A stream that failed before it was acknowledged: the newest acknowledged older stream stays in
-    charge and every other older one ends (quad F1)."""
+    charge and every other older one ends (quad F1), waited for up to _STREAM_END_WAIT_S."""
     state.streams.pop(me, None)
     if state.listen_task is not me:
         return  # a newer stream is opening; it answers for every older one now
@@ -570,7 +618,7 @@ async def _fall_back(state: _SessionState, me: asyncio.Task) -> None:
         state.listen_task, state.listening_for = in_charge, state.streams[in_charge]
     else:
         state.listen_task, state.listening_for, state.subscribed = None, None, set()
-    await _end_streams([t for t in older if t is not in_charge])
+    _report_lingering(server, await _end_streams([t for t in older if t is not in_charge], _STREAM_END_WAIT_S))
 
 
 def _back_off(server, state: _SessionState, desired: frozenset[str]) -> None:
@@ -604,15 +652,51 @@ async def run_subscription_loop(server) -> None:
                 delay = _LEADER_RETRY_S
             await waker.sleep(delay)
     finally:
-        await _end_streams([*state.flushing.values(), *state.streams])
-        # Neither a lock thread nor a seen.json write may outlive the session's hold on the lock.
-        await state.lock.settle(_TEARDOWN_WAIT_S)
-        if state.seen_writing is not None and not state.seen_writing.done():
-            await asyncio.wait([state.seen_writing], timeout=_TEARDOWN_WAIT_S)
-        state.lock.release()
-        if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
-            server._resource_subscription_state = None
-        waker.close()
+        interrupted = False
+        try:
+            interrupted = await _through_cancels(_wind_down(server, state))
+        finally:
+            # Always reached, however the waits above ended: a lock kept past here would be held for
+            # the life of the process with no session to use it (quad2 QI-D1).
+            state.lock.release()
+            if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
+                server._resource_subscription_state = None
+            waker.close()
+        if interrupted:
+            raise asyncio.CancelledError  # the cancel that landed on the teardown, passed on once the lock is free
+
+
+async def _wind_down(server, state: _SessionState) -> None:
+    """End the session's streams and forwards, then wait for a lock thread and a seen.json write still
+    under way (neither may outlive the hold on the lock), all within one _TEARDOWN_BUDGET_S. Anything
+    still running at its end is left to finish on its own, logged once (quad2 QI-D2, QP-P2)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _TEARDOWN_BUDGET_S
+
+    def left() -> float:
+        return max(0.0, deadline - loop.time())
+    lingering = await _end_streams([*state.flushing.values(), *state.streams], left())
+    lingering += not await state.lock.settle(left())
+    writing = state.seen_writing
+    if writing is not None and not writing.done():
+        await asyncio.wait([writing], timeout=left())
+        lingering += not writing.done()
+    _report_lingering(server, lingering)
+
+
+async def _through_cancels(coro) -> bool:
+    """Await *coro* to its end through any cancel of the caller (it must be bounded). True when a
+    cancel was swallowed meanwhile: the caller re-raises it once done."""
+    task = asyncio.ensure_future(coro)
+    interrupted = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            return interrupted
+        except asyncio.CancelledError:
+            interrupted = True
+            if task.done():  # cancelled itself (event loop shutdown cancels every task): nothing to wait for
+                return interrupted
 
 
 def start_subscription_task(server) -> Optional[asyncio.Task]:
@@ -778,9 +862,11 @@ async def _save_seen(state: _SessionState) -> None:
 def _write_seen(lock: _HolderLock, snapshot: dict) -> None:
     """Write seen.json, in the writing thread, only while *lock* is still held: a write that queued
     until after the lock was let go would overwrite what a process that took over since recorded
-    (quad F4). The loop waits for a write under way before letting go."""
-    if lock.held:
-        atomic_json_write(lock.seen_path, snapshot, mode=0o600)
+    (quad F4). The check and the write are one step under ``lock.writing``, which the release takes
+    too (quad2 QI-D5)."""
+    with lock.writing:
+        if lock.held:
+            atomic_json_write(lock.seen_path, snapshot, mode=0o600)
 
 
 def _consume(future: asyncio.Future) -> None:

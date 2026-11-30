@@ -78,11 +78,13 @@ def routes(home: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def store_route(server_name: str, uri: str) -> str:
+def store_route(server_name: str, uri: str, scope: str | None = None) -> str:
+    """A stored route; *scope* None writes none, as routes stored before scopes were recorded."""
     from hermes_cli.webhook import _MISSING_SUBSCRIPTION
     name = subs._route_name(server_name, uri)
+    block = {"server": server_name, "uri": uri, **({"scope": scope} if scope else {})}
     subs._replace_route(name, {"secret": new_secret(), "prompt": subs._resource_prompt(server_name, ""),
-                               "deliver": "log", "mcp_resource": {"server": server_name, "uri": uri}},
+                               "deliver": "log", "mcp_resource": block},
                         _MISSING_SUBSCRIPTION)
     return name
 
@@ -191,11 +193,13 @@ def fake_server():
                            _config={"resource_debounce_seconds": 0}, _resource_subscription_state=None)
 
 
-def holding_state(server, *, modern: bool, subscribed_uris=(URI,)):
-    """Make *server* the holder of its subscriptions, as ``run_subscription_loop`` would."""
+def holding_state(server, *, modern: bool, subscribed_uris=(URI,), subtree=()):
+    """Make *server* the holder of its subscriptions, as ``run_subscription_loop`` would; *subtree*
+    are the subscribed URIs whose routes record ``scope: subtree`` (``_reconcile`` reads them)."""
     state = subs._SessionState(server.name, modern=modern)
     assert state.lock.try_acquire()
     state.subscribed = set(subscribed_uris)
+    state.subtree = set(subtree)
     server._resource_subscription_state = state
     return state
 
@@ -252,12 +256,12 @@ def test_a_re_read_that_finds_the_same_content_starts_no_second_run(home, posted
 
 
 def test_a_storm_of_sub_resource_updates_coalesces_into_one_forward(home, posted):
-    store_route("mock", "mock://docs")
+    store_route("mock", "mock://docs", scope="subtree")
 
     async def scenario():
         server = fake_server()
         server._config["resource_debounce_seconds"] = 0.2
-        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",))
+        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",), subtree=("mock://docs",))
         try:
             for i in range(100):
                 subs.handle_resource_updated(server, f"mock://docs/{i}")
@@ -305,13 +309,87 @@ def test_updates_are_ignored_without_the_lock_or_a_subscription():
     assert state.changed == {} and state.flushing == {}
 
 
-def test_owning_uri_matches_exact_then_longest_parent_only_where_allowed():
+def test_owning_uri_matches_exact_then_longest_subtree_parent():
     subscribed = {"mock://docs", "mock://docs/a"}
-    assert subs._owning_uri("mock://docs/a", subscribed, allow_sub_resources=False) == "mock://docs/a"
-    assert subs._owning_uri("mock://docs/b", subscribed, allow_sub_resources=False) is None
-    assert subs._owning_uri("mock://docs/a/section", subscribed, allow_sub_resources=True) == "mock://docs/a"
-    assert subs._owning_uri("mock://docs/b", subscribed, allow_sub_resources=True) == "mock://docs"
-    assert subs._owning_uri("mock://docsx", subscribed, allow_sub_resources=True) is None
+    assert subs._owning_uri("mock://docs/a", subscribed, subtree=()) == "mock://docs/a"
+    assert subs._owning_uri("mock://docs/b", subscribed, subtree=()) is None
+    assert subs._owning_uri("mock://docs/a/section", subscribed, subtree=subscribed) == "mock://docs/a"
+    assert subs._owning_uri("mock://docs/b", subscribed, subtree=subscribed) == "mock://docs"
+    assert subs._owning_uri("mock://docsx", subscribed, subtree=subscribed) is None
+    # Only subtree-scoped subscriptions own sub-resources: the exact-scope one is passed over.
+    assert subs._owning_uri("mock://docs/a/section", subscribed, subtree={"mock://docs"}) == "mock://docs"
+    assert subs._owning_uri("mock://docs/a/section", subscribed, subtree={"mock://docs/a"}) == "mock://docs/a"
+
+
+MODERN = "2026-07-28"
+
+
+@pytest.mark.parametrize("scope", [None, "exact"], ids=["no-scope", "exact"])
+def test_a_2026_session_ignores_sub_resource_updates_for_an_exact_scope_route(home, posted, no_listen, scope):
+    store_route("mock", "mock://docs", scope=scope)
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",))
+        try:
+            await subs._reconcile(server, state)  # reads the routes' scopes
+            subs.handle_resource_updated(server, "mock://docs/a")
+            assert state.changed == {} and state.flushing == {}
+            subs.handle_resource_updated(server, "mock://docs")  # positive control
+            await async_wait_until(lambda: posted and not state.flushing, timeout=5)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    (_, payload), = posted
+    assert payload["changed_uris"] == ["mock://docs"]
+
+
+def test_a_2026_session_forwards_sub_resource_updates_for_a_subtree_route(home, posted, no_listen):
+    store_route("mock", "mock://docs", scope="subtree")
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",))
+        try:
+            await subs._reconcile(server, state)
+            subs.handle_resource_updated(server, "mock://docs/a")
+            await async_wait_until(lambda: posted and not state.flushing, timeout=5)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    (_, payload), = posted
+    assert payload["changed_uris"] == ["mock://docs/a"]
+
+
+@pytest.fixture
+def no_listen(monkeypatch):
+    """_reconcile on a 2026 session without opening a real listen stream."""
+    async def reconcile_listen(server, state, desired):
+        state.subscribed = set(desired)
+    monkeypatch.setattr(subs, "_reconcile_listen", reconcile_listen)
+
+
+@pytest.mark.parametrize("protocol,scope,asked_wide", [
+    (MODERN, "subtree", True), ("2025-11-25", "exact", False)], ids=["2026", "2025"])
+def test_subscribe_records_the_scope_the_approval_named(home, monkeypatch, protocol, scope, asked_wide):
+    asked = []
+    monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                        lambda message, detail, **k: asked.append(message) or "accept")
+    server = tool_server(MagicMock(protocol_version=protocol))
+    args = {"uri": URI, "_consented_scope": "subtree"}  # a model can't widen it
+    # The tool handler's sequence: validate, gate (the approval), then the call, on one args dict.
+    assert subs._args_error(args) is None and subs._subscribe_gate("mock", server, args) is None
+    result = asyncio.run(subs._subscribe_resource(server, args))
+    assert "subscribed" in result
+    assert routes(home)[subs._route_name("mock", URI)]["mcp_resource"]["scope"] == scope
+    assert ("any resource under it" in asked[0]) is asked_wide
+
+
+def test_a_subscribe_without_the_approval_records_the_exact_scope(home):
+    asyncio.run(subs._subscribe_resource(tool_server(MagicMock(protocol_version=MODERN)), {"uri": URI}))
+    assert routes(home)[subs._route_name("mock", URI)]["mcp_resource"]["scope"] == "exact"
 
 
 # ---- prompt framing ----
@@ -518,15 +596,12 @@ class PlainSession(FakeSession):
 ], ids=["read_uri", "changed"])
 def test_server_sent_uris_reach_the_payload_without_invisible_characters(home, posted, updated):
     owner = "mock://docs\u202e"  # a route stored before validation, or written by another tool
-    name = store_route("mock", owner)
-    routes_now = routes(home)
-    routes_now[name]["mcp_resource"]["scope"] = "subtree"
-    (home / "webhook_subscriptions.json").write_text(json.dumps(routes_now))
+    store_route("mock", owner, scope="subtree")
 
     async def scenario():
         server = fake_server()
         server.session = PlainSession()
-        state = holding_state(server, modern=True, subscribed_uris=(owner,))
+        state = holding_state(server, modern=True, subscribed_uris=(owner,), subtree=(owner,))
         try:
             for uri in updated:
                 subs.handle_resource_updated(server, uri)

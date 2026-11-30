@@ -9,8 +9,11 @@ Opt-in per server (``mcp_servers.<name>.resource_subscriptions: true``), and onl
 server declares ``capabilities.resources.subscribe``.
 
 Each subscription is a dynamic webhook route (``webhook_subscriptions.json``) with an ``mcp_resource``
-block (server, uri): the route is the durable record and its delivery contract (prompt, destination,
-signing secret). Unlike the ``events/*`` extension the server never calls back: updates arrive on the
+block (server, uri, scope): the route is the durable record and its delivery contract (prompt,
+destination, signing secret). ``scope`` is what the user approved: ``subtree`` (the URI and, as
+2026-07-28 servers may report, the resources under it) only when the approval was asked on a 2026-07-28
+session and said so; otherwise, and for routes without the field, ``exact``. Unlike the ``events/*``
+extension the server never calls back: updates arrive on the
 live MCP session, and the client process forwards each one, signed, to the gateway's webhook listener.
 That reuses the webhook path's durable admission, dedupe, rate limit and delivery, and needs no public URL.
 
@@ -103,14 +106,12 @@ def is_modern_session(session) -> bool:
     return getattr(session, "protocol_version", None) in MODERN_PROTOCOL_VERSIONS
 
 
-def _owning_uri(uri: str, subscribed, *, allow_sub_resources: bool) -> Optional[str]:
-    """The subscribed URI an update belongs to: itself, or, where the protocol allows updates for
-    sub-resources (2026-07-28), the longest subscribed URI it sits under."""
+def _owning_uri(uri: str, subscribed, *, subtree) -> Optional[str]:
+    """The subscribed URI an update belongs to: itself, or the longest subscribed URI in *subtree* (the
+    subscriptions approved for the resources under them, on a 2026-07-28 session) that it sits under."""
     if uri in subscribed:
         return uri
-    if not allow_sub_resources:
-        return None
-    parents = [s for s in subscribed if uri.startswith(s.rstrip("/") + "/")]
+    parents = [s for s in subscribed if s in subtree and uri.startswith(s.rstrip("/") + "/")]
     return max(parents, key=len) if parents else None
 
 
@@ -260,6 +261,9 @@ class _SessionState:
         self.lock = _HolderLock(server_name)
         self.modern = modern
         self.subscribed: set[str] = set()
+        # The subscribed URIs whose routes record ``scope: subtree`` (approved, on a 2026-07-28
+        # session, for the resources under them too); read from the routes by each reconcile pass.
+        self.subtree: set[str] = set()
         # Subscribed URI -> the URIs whose updates are waiting to be forwarded (itself and/or
         # sub-resources), and the one task forwarding them. Keyed by subscribed URI, so a storm of
         # sub-resource updates coalesces into one forward per subscription.
@@ -287,7 +291,11 @@ async def _desired(server) -> set[str]:
 async def _reconcile(server, state: _SessionState) -> None:
     """Make the server-side subscriptions of this session match the stored routes."""
     if state.modern:
-        await _reconcile_listen(server, state, frozenset(await _desired(server)))
+        routes = await asyncio.to_thread(_enabled_routes, server.name)
+        # A route without the field predates it: exact URI only, as a 2025-era approval named it.
+        state.subtree = {uri for uri, (_, route) in routes.items()
+                         if route["mcp_resource"].get("scope") == "subtree"}
+        await _reconcile_listen(server, state, frozenset(routes))
         return
     for uri in sorted(await _desired(server) - state.subscribed):
         try:
@@ -405,7 +413,13 @@ def handle_resource_updated(server, uri: str) -> None:
     state = _state(server)
     owner = None
     if state is not None and state.lock.held:
-        owner = _owning_uri(uri, state.subscribed, allow_sub_resources=state.modern)
+        # Only a 2026-07-28 session reports sub-resources, and only subtree-scoped routes take them.
+        subtree = state.subtree if state.modern else ()
+        owner = _owning_uri(uri, state.subscribed, subtree=subtree)
+        if owner is None and state.modern and _owning_uri(uri, state.subscribed, subtree=state.subscribed):
+            logger.debug("MCP server '%s': update for %s ignored: it is under a subscription approved for "
+                         "its exact URI only", server.name, uri)
+            return
     if state is None or owner is None:
         logger.debug("MCP server '%s': resource update for %s not subscribed here (ignored)", server.name, uri)
         return
@@ -441,6 +455,10 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
     if entry is None:
         return  # unsubscribed or turned off while debouncing
     route_name, route = entry
+    if route["mcp_resource"].get("scope") != "subtree":
+        changed = changed & {owner}  # rescoped to its exact URI meanwhile: sub-resource updates are dropped
+        if not changed:
+            return
     # One changed URI: read it. Several sub-resources at once: read the subscribed one and list them.
     read_uri = next(iter(changed)) if len(changed) == 1 else owner
     content, note = await _read_content(server, read_uri)
@@ -603,9 +621,17 @@ def _consent_error(server_name: str, args: dict, *, modern: bool) -> Optional[st
 
 
 def _subscribe_gate(server_name: str, server, args: dict) -> Optional[str]:
+    """Setup checks and the approval. The scope the approval named is handed to ``_subscribe_resource``
+    on the same args dict (``_consented_scope``), overwriting anything the model put there: "subtree"
+    only when a 2026-07-28 session's question offered the resources under the URI."""
+    args.pop("_consented_scope", None)
     if setup := _setup_error():
         return tool_error(setup)
-    return _consent_error(server_name, args, modern=is_modern_session(server.session))
+    modern = is_modern_session(server.session)
+    if refused := _consent_error(server_name, args, modern=modern):
+        return refused
+    args["_consented_scope"] = "subtree" if modern else "exact"
+    return None
 
 
 async def _await_listen_confirmation(server, uri: str) -> Optional[bool]:
@@ -640,7 +666,8 @@ async def _subscribe_resource(server, args: dict) -> dict:
         "deliver": args.get("deliver") or "log", "profile": "default",
         **({"deliver_extra": deliver_extra} if deliver_extra else {}),
         "created_at": (existing or {}).get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "mcp_resource": {"server": server.name, "uri": uri}}
+        "mcp_resource": {"server": server.name, "uri": uri,
+                         "scope": "subtree" if args.get("_consented_scope") == "subtree" else "exact"}}
     expected = existing if existing is not None else _webhook._MISSING_SUBSCRIPTION
     try:
         await asyncio.to_thread(_replace_route, route_name, route, expected)

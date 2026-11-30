@@ -1032,7 +1032,8 @@ mcp_servers:
 
 Servers whose capabilities declare `resources.subscribe` then get two more utility tools:
 
-- `subscribe_resource`: watch one exact resource URI, with what to do when it changes
+- `subscribe_resource`: watch a resource URI (on a 2026-07-28 connection, also the resources under it;
+  see below), with what to do when it changes
   (`instructions`, up to 2000 characters) and where each run's result goes (`deliver`,
   `deliver_chat_id`; limits as for `subscribe_event` above). You are asked to approve every
   subscription, since it starts unattended agent runs; the approval shows the URI (any non-printable
@@ -1053,8 +1054,12 @@ Hermes speaks both protocol eras. On a 2025-era connection (the `initialize` han
 `resources/subscribe` for each URI and acts on `notifications/resources/updated` for that exact URI.
 The 2026-07-28 revision removed those methods; there Hermes opens one `subscriptions/listen` stream
 naming every URI, and re-opens it when the set changes or the stream drops. That revision lets a
-server report updates for sub-resources of a subscribed URI: they are delivered too, and updates
-that arrive together are combined into one run that lists the changed URIs. If the server refuses a
+server report updates for sub-resources of a subscribed URI. When you subscribe on such a connection,
+the approval says the subscription covers the resources under the URI too, and their updates are
+delivered; updates that arrive together are combined into one run that lists the changed URIs. A
+subscription approved on a 2025-era connection covers its exact URI only, and stays that way when a
+later connection is 2026-era (subscriptions stored before Hermes recorded the scope count as exact
+too): subscribe again on the 2026-era connection to widen it. If the server refuses a
 URI, `subscribe_resource` reports it and removes the subscription.
 
 Unlike [MCP Events](#mcp-events-experimental), the server never calls Hermes back, so no public URL

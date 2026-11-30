@@ -1106,7 +1106,10 @@ subscription's own `whsec_` secret, to the gateway's webhook listener on this ma
   So a change made while nothing was subscribed (the connection down, including with `lazy: true`
   or `idle_timeout_seconds`, or between one process exiting and another taking over) arrives late,
   as one run with the current content. What the last run got is recorded next to the lock
-  (`<server>.seen.json`). The re-read covers the subscribed URI's own text only: changes under a
+  (`<server>.seen.json`). It is recorded as soon as the run's delivery is under way, so a connection
+  that ends mid-delivery does not make the next one send it again. A re-read that fails is tried
+  again on the next pass, up to three times in all, then given up with a warning. The re-read covers
+  the subscribed URI's own text only: changes under a
   subscription that covers the resources below its URI, changes to binary content, and changes undone
   before the URI is subscribed again are not caught up.
 - An update is dropped when the gateway's listener is not running (after a refused connection,

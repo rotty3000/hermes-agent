@@ -1,6 +1,9 @@
 """Catch-up after a (re)subscribe: the seen.json comparison."""
 
 import asyncio
+import logging
+import threading
+from types import SimpleNamespace
 
 import pytest
 from mcp.shared.exceptions import MCPError
@@ -166,7 +169,7 @@ def test_a_catch_up_whose_post_fails_is_tried_again_next_time(home, monkeypatch)
     outcomes = [False, True]
     sent = []
 
-    async def post(route_name, route, payload):
+    async def post(route_name, route, payload, on_handed=None):
         sent.append(payload)
         return outcomes.pop(0)
     monkeypatch.setattr(subs, "_post_update", post)
@@ -242,3 +245,159 @@ def test_the_baselines_of_removed_routes_are_dropped(home, posted):
 
     asyncio.run(scenario())
     assert set(_seen(home)) == {URI}
+
+
+class FlakySession(FakeSession):
+    """``read_resource`` fails the first *failures* times, then answers."""
+
+    def __init__(self, failures: int):
+        super().__init__()
+        self.failures = failures
+
+    async def read_resource(self, uri):
+        self.reads.append(uri)
+        if self.failures:
+            self.failures -= 1
+            raise MCPError(-32603, "boom")
+        return SimpleNamespace(contents=[SimpleNamespace(text=f"{uri} {self.version}", blob=None)])
+
+
+def test_a_catch_up_whose_re_read_fails_is_tried_again_on_the_next_pass(home, posted):
+    """A transient read failure does not drop the catch-up: the next pass re-reads it, and a change
+    made while nothing was subscribed is still forwarded (quad2 QI-D3)."""
+    store_route("mock", URI)
+
+    async def scenario():
+        server = fake_server()
+        server.session = FlakySession(failures=1)
+        state = holding_state(server, modern=False)
+        state.seen = {URI: subs._seen_digest(f"{URI} v1", "")}
+        server.session.version = "v2"  # changed while it was not subscribed
+        try:
+            subs._catch_up(server, state, [URI])
+            await _settled(state)
+            assert posted == []
+            await subs._reconcile(server, state)  # the next pass
+            await async_wait_until(lambda: posted, timeout=5)
+            await _settled(state)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    (_, payload), = posted
+    assert "v2" in payload["data"]
+
+
+def test_a_failed_first_subscribe_read_retries_its_baseline(home, posted):
+    """The first subscribe's read failed: the next pass reads it again and records the baseline, so
+    a later change is compared against it rather than taken as the baseline (quad2 QI-D3)."""
+    store_route("mock", URI)
+
+    async def scenario():
+        server = fake_server()
+        server.session = FlakySession(failures=1)
+        state = holding_state(server, modern=False)
+        try:
+            subs._catch_up(server, state, [URI])
+            await _settled(state)
+            await subs._reconcile(server, state)
+            await async_wait_until(lambda: URI in state.seen, timeout=5)
+            await _settled(state)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    assert posted == [] and URI in _seen(home)
+
+
+def test_a_catch_up_that_keeps_failing_is_given_up_and_logged(home, posted, caplog):
+    """Bounded: after _CATCH_UP_ATTEMPTS failed re-reads the catch-up is dropped with a warning
+    (quad2 QI-D3)."""
+    store_route("mock", URI)
+
+    async def scenario():
+        server = fake_server()
+        server.session = FlakySession(failures=100)
+        state = holding_state(server, modern=False)
+        try:
+            subs._catch_up(server, state, [URI])
+            await _settled(state)
+            for _ in range(subs._CATCH_UP_ATTEMPTS + 2):
+                await subs._reconcile(server, state)
+                await _settled(state)
+            return len(server.session.reads)
+        finally:
+            state.lock.release()
+
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+        reads = asyncio.run(scenario())
+    assert reads == subs._CATCH_UP_ATTEMPTS and posted == []
+    gave_up = [r for r in caplog.records if "gave up" in r.getMessage()]
+    assert len(gave_up) == 1
+
+
+def test_a_post_handed_to_the_pool_is_recorded_even_if_the_forward_is_cancelled(home, monkeypatch):
+    """A POST already running in the pool completes on its own; the catch-up records the content as
+    forwarded once the POST is handed off, so a cancel then (the session ending) does not make the
+    next holder send it again (quad2 QI-D4)."""
+    import hermes_cli.webhook
+    store_route("mock", URI)
+    handed, finish = threading.Event(), threading.Event()
+
+    def post_once(*args):
+        handed.set()
+        finish.wait(30)
+        return "ok", "200"
+    monkeypatch.setattr(hermes_cli.webhook, "_route_url", lambda name, route: "http://127.0.0.1:9/webhooks/r")
+    monkeypatch.setattr(subs, "_post_once", post_once)
+    monkeypatch.setattr(subs, "_gateway_down_until", {})
+
+    async def scenario():
+        server = fake_server()
+        server.session.version = "v2"
+        state = holding_state(server, modern=False)
+        state.seen = {URI: subs._seen_digest(f"{URI} v1", "")}
+        try:
+            subs._catch_up(server, state, [URI])
+            await async_wait_until(handed.is_set, timeout=5)
+            task = state.flushing[URI]
+            # Recorded (and written) while the POST is still under way, not once it has answered.
+            await async_wait_until(lambda: state.seen_writing is not None, timeout=5,
+                                   what="the record of the handed-off POST")
+            writing = state.seen_writing
+            assert writing is not None
+            await asyncio.wait([writing], timeout=5)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            finish.set()
+            state.lock.release()
+
+    asyncio.run(scenario())
+    assert _seen(home) == {URI: subs._seen_digest(f"{URI} v2", "")}
+
+
+def test_a_post_that_fails_after_the_hand_off_leaves_the_catch_up_to_resend(home, monkeypatch):
+    """The record made at the hand-off is undone when the POST does not get through, so the next
+    catch-up still sends it (quad2 QI-D4)."""
+    import hermes_cli.webhook
+    store_route("mock", URI)
+    monkeypatch.setattr(hermes_cli.webhook, "_route_url", lambda name, route: "http://127.0.0.1:9/webhooks/r")
+    monkeypatch.setattr(subs, "_post_once", lambda *a: ("fail", "stub"))
+    monkeypatch.setattr(subs, "_gateway_down_until", {})
+    baseline = subs._seen_digest(f"{URI} v1", "")
+
+    async def scenario():
+        server = fake_server()
+        server.session.version = "v2"
+        state = holding_state(server, modern=False)
+        state.seen = {URI: baseline}
+        try:
+            subs._catch_up(server, state, [URI])
+            await _settled(state)
+            return dict(state.seen)
+        finally:
+            state.lock.release()
+
+    assert asyncio.run(scenario()) == {URI: baseline}
+    assert _seen(home) in ({}, {URI: baseline})

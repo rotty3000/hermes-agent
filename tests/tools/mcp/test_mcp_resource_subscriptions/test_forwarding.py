@@ -26,7 +26,7 @@ def test_an_update_during_a_forward_is_forwarded_again_with_the_latest_content(h
     async def scenario():
         first_post_started, release_first_post = asyncio.Event(), asyncio.Event()
 
-        async def slow_post(route_name, route, payload):
+        async def slow_post(route_name, route, payload, on_handed=None):
             sent.append(payload["data"])
             if len(sent) == 1:
                 first_post_started.set()

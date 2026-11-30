@@ -53,6 +53,7 @@ import urllib.error
 import urllib.request
 import uuid
 import warnings
+from collections.abc import Awaitable, Callable
 from collections.abc import Set as AbstractSet
 from typing import Any, Optional, cast
 
@@ -101,6 +102,9 @@ _RELEASE_WRITE_WAIT_S = 1.0
 _STREAM_END_WAIT_S = 2.0
 # How many listen streams may be opening (not yet acknowledged) at once (quad2 QP-P3).
 _MAX_PENDING_STREAMS = 2
+# How many times a catch-up re-read (or a first subscribe's baseline read) is tried, one loop pass
+# apart, before it is given up with a warning (quad2 QI-D3).
+_CATCH_UP_ATTEMPTS = 3
 # How long subscribe_resource waits for a 2026-07-28 listen stream to confirm a new URI.
 _LISTEN_CONFIRM_S = 10.0
 # A listen stream that keeps failing to open for the same set of URIs is retried after this, doubling
@@ -381,6 +385,10 @@ class _SessionState:
         # loop waits for it before letting go of the lock (quad F4).
         self.seen_writing: Optional[asyncio.Future] = None
         self.catch_up: set[str] = set()
+        # Catch-ups whose re-read failed: how many times each has failed, and those waiting for the
+        # next loop pass to be queued again (_CATCH_UP_ATTEMPTS in all; quad2 QI-D3).
+        self.catch_up_failures: dict[str, int] = {}
+        self.catch_up_retry: set[str] = set()
         # 2026-07-28 sessions: the newest listen stream, the URIs it was opened for, and the URIs the
         # server refused on the last stream.
         self.listen_task: Optional[asyncio.Task] = None
@@ -421,6 +429,7 @@ async def _reconcile(server, state: _SessionState) -> None:
                          if route["mcp_resource"].get("scope") == "subtree"}
         await _forget_seen(state, set(routes))
         await _reconcile_listen(server, state, frozenset(routes))
+        _retry_catch_ups(server, state)
         return
     desired = await _desired(server)
     await _forget_seen(state, desired)
@@ -442,6 +451,28 @@ async def _reconcile(server, state: _SessionState) -> None:
             logger.info("MCP server '%s': unsubscribed from resource %s", server.name, uri)
         except _rpc_errors() as exc:
             logger.warning("MCP server '%s': resources/unsubscribe %s failed: %s", server.name, uri, exc)
+    _retry_catch_ups(server, state)
+
+
+def _retry_catch_ups(server, state: _SessionState) -> None:
+    """Queue again, once per pass, the catch-ups whose re-read failed and whose URI is still subscribed."""
+    due, state.catch_up_retry = state.catch_up_retry & state.subscribed, set()
+    for uri in set(state.catch_up_failures) - state.subscribed:
+        del state.catch_up_failures[uri]
+    _catch_up(server, state, sorted(due))
+
+
+def _catch_up_failed(server, state: _SessionState, owner: str) -> None:
+    """A catch-up's re-read failed: try it again on the next pass, up to _CATCH_UP_ATTEMPTS in all."""
+    failures = state.catch_up_failures.get(owner, 0) + 1
+    if failures < _CATCH_UP_ATTEMPTS:
+        state.catch_up_failures[owner] = failures
+        state.catch_up_retry.add(owner)
+        return
+    state.catch_up_failures.pop(owner, None)
+    logger.warning("MCP server '%s': gave up re-reading %s after %d failed tries; a change made while it was "
+                   "not subscribed may not be forwarded", server.name, _clean_text(owner, _MAX_NOTIFIED_URI_CHARS),
+                   failures)
 
 
 async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str]) -> None:
@@ -751,6 +782,8 @@ def handle_resource_updated(server, uri: str) -> None:
         return
     logger.info("MCP server '%s': resource updated %s", server.name, _clean_text(uri, _MAX_NOTIFIED_URI_CHARS))
     state.catch_up.discard(owner)  # an update the server sent: forwarded as one, baseline or not
+    state.catch_up_retry.discard(owner)  # and its forward re-reads the content anyway
+    state.catch_up_failures.pop(owner, None)
     _queue(server, state, owner, uri)
 
 
@@ -817,8 +850,12 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
     # The subscribed URI's own content, as the catch-up compares it; None when it wasn't read.
     seen = None if read_uri != owner or note.startswith(_READ_FAILED_NOTE) else _seen_digest(content, note)
     if catching_up:
-        if seen is None or state.seen.get(owner, seen) == seen:
-            if seen is not None and owner not in state.seen:
+        if seen is None:  # the re-read failed: tried again on the next pass (quad2 QI-D3)
+            _catch_up_failed(server, state, owner)
+            return
+        state.catch_up_failures.pop(owner, None)
+        if state.seen.get(owner, seen) == seen:
+            if owner not in state.seen:
                 await _record_seen(state, owner, seen)  # the first subscribe: the baseline
             return
         logger.info("MCP server '%s': %s changed while it was not subscribed; forwarding it", server.name, owner)
@@ -841,10 +878,28 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
                "subscribed_uri": _clean_text(owner, _MAX_URI_CHARS), "changed_uris": listed,
                "data": data, "content_note": note,
                "notified_at": int(time.time())}
-    if await _post_update(route_name, route, payload):
+    previous, handed, on_handed = state.seen.get(owner), False, None
+    if seen is not None:
+        recorded: str = seen
+
+        async def record_handed() -> None:
+            # A POST handed to the pool runs to its end even if this forward is cancelled meanwhile
+            # (the session ending), so it counts as forwarded from here on: the next holder must not
+            # resend it (quad2 QI-D4). Undone below if the POST does not get through.
+            nonlocal handed
+            handed = True
+            await _record_seen(state, owner, recorded)
+        on_handed = record_handed
+    if await _post_update(route_name, route, payload, on_handed=on_handed):
         state.last_forwarded[owner] = digest
-        if seen is not None:
+        if seen is not None and not handed:
             await _record_seen(state, owner, seen)
+    elif handed and state.seen.get(owner) == seen:
+        if previous is None:
+            state.seen.pop(owner, None)
+        else:
+            state.seen[owner] = previous
+        await _save_seen(state)
 
 
 def _seen_digest(content: str, note: str) -> str:
@@ -966,10 +1021,13 @@ def _pool() -> concurrent.futures.ThreadPoolExecutor:
     return _post_pool
 
 
-async def _post_update(route_name: str, route: dict, payload: dict) -> bool:
+async def _post_update(route_name: str, route: dict, payload: dict,
+                       on_handed: Optional[Callable[[], Awaitable[None]]] = None) -> bool:
     """POST one update to the gateway's webhook listener. One delivery id across retries, so a retry
     after a lost response is answered as a duplicate rather than run twice. A refused connection is
-    not retried, and further updates skip the listener for a while (the gateway is not running)."""
+    not retried, and further updates skip the listener for a while (the gateway is not running).
+    *on_handed* is awaited once the first attempt is in the pool, where it runs to its end even if
+    this caller is cancelled."""
     url = await asyncio.to_thread(_webhook._route_url, route_name, route)  # reads config.yaml
     if _gateway_down_until.get(url, 0.0) > time.monotonic():
         logger.warning("MCP resource update for route %s dropped: the gateway's webhook listener at %s "
@@ -980,7 +1038,11 @@ async def _post_update(route_name: str, route: dict, payload: dict) -> bool:
     loop = asyncio.get_running_loop()
     reason: Any = None
     for attempt in range(1, _POST_ATTEMPTS + 1):
-        outcome, reason = await loop.run_in_executor(_pool(), _post_once, url, route.get("secret", ""), msg_id, body)
+        sending = loop.run_in_executor(_pool(), _post_once, url, route.get("secret", ""), msg_id, body)
+        sending.add_done_callback(_consume)  # its caller may be cancelled before it ends
+        if attempt == 1 and on_handed is not None:
+            await on_handed()
+        outcome, reason = await sending
         if outcome == "ok":
             _gateway_down_until.pop(url, None)
             logger.info("MCP resource update for %s forwarded to route %s (%s)", payload["subscribed_uri"],

@@ -34,7 +34,7 @@ def posted(monkeypatch):
     """Captures forwarded updates instead of POSTing them."""
     sent: list[tuple[str, dict]] = []
 
-    async def capture(route_name, route, payload):
+    async def capture(route_name, route, payload, on_handed=None):
         sent.append((route_name, payload))
         return True
     monkeypatch.setattr(subs, "_post_update", capture)

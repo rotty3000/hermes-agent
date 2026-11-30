@@ -1,5 +1,9 @@
-"""hermes webhook — manage dynamic webhook subscriptions from the CLI."""
+"""hermes webhook — manage dynamic webhook subscriptions from the CLI.
 
+Also the subscription store's shared helpers, and the Standard Webhooks (Svix) ``v1`` signer that the
+MCP resource-subscription client signs with and the gateway's webhook adapter verifies with."""
+
+import base64
 import hashlib
 import hmac
 import json
@@ -27,6 +31,31 @@ _MISSING_SUBSCRIPTION = object()
 
 class SubscriptionMutationConflict(RuntimeError):
     """The route changed after a caller took the snapshot it intended to replace."""
+
+
+def standard_webhooks_key(secret: str) -> bytes:
+    """The HMAC key of a Standard Webhooks (Svix) secret: base64 after ``whsec_``, or a raw shared
+    secret's bytes (some providers document Svix-style headers but hand out raw secrets). ValueError
+    for undecodable base64 and for a blank key: ``whsec_`` alone decodes to b"", a public HMAC key,
+    and HMAC zero-pads the key, so an all-NUL (or blank) key signs exactly like b""."""
+    if secret.startswith("whsec_"):
+        try:
+            key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
+        except ValueError as exc:  # binascii.Error, or non-ASCII text
+            raise ValueError("the whsec_ signing secret is not valid base64") from exc
+    else:
+        key = secret.encode()
+    if not key.strip(b"\x00 \t\r\n\x0b\x0c"):
+        raise ValueError("the signing secret is blank")
+    return key
+
+
+def standard_webhooks_digest(secret: str, msg_id: str, timestamp: str, body: bytes) -> str:
+    """The base64 HMAC-SHA256 of ``{id}.{timestamp}.{body}``: the ``v1,<digest>`` signature that
+    the MCP resource-subscription client sends and the gateway's webhook adapter verifies.
+    ValueError for a secret ``standard_webhooks_key`` refuses."""
+    signed = msg_id.encode() + b"." + timestamp.encode() + b"." + body
+    return base64.b64encode(hmac.new(standard_webhooks_key(secret), signed, hashlib.sha256).digest()).decode()
 
 
 def _subscriptions_path() -> Path:

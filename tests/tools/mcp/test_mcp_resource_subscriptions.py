@@ -8,8 +8,12 @@ The integration tests drive the real SDK client against the stdio mocks in ``tes
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import http.server
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -524,6 +528,66 @@ def test_signature_verifies_with_the_webhook_adapter():
     signature = subs._sign(secret, msg_id, ts, body)
     assert _validate_svix_signature(body, secret, msg_id, ts, signature)
     assert not _validate_svix_signature(body + b" ", secret, msg_id, ts, signature)
+
+
+def test_a_raw_secret_signs_and_verifies_too():
+    from gateway.platforms.webhook import _validate_svix_signature
+    body, msg_id, ts = b"{}", "mcp-res-1", str(int(time.time()))
+    assert _validate_svix_signature(body, "raw-shared-secret", msg_id, ts,
+                                    subs._sign("raw-shared-secret", msg_id, ts, body))
+
+
+BLANK_KEYS = ["", "whsec_", "whsec_" + base64.b64encode(b"\0" * 32).decode(),
+              "whsec_" + base64.b64encode(b" \t\0").decode(), "whsec_not*base64", "\0\0"]
+
+
+@pytest.mark.parametrize("secret", BLANK_KEYS)
+def test_the_signer_refuses_a_blank_or_undecodable_key(secret):
+    with pytest.raises(ValueError):
+        subs._sign(secret, "mcp-res-1", "1", b"{}")
+
+
+@pytest.mark.parametrize("secret", BLANK_KEYS)
+def test_the_validator_refuses_a_blank_or_undecodable_key(secret):
+    from gateway.platforms.webhook import _validate_svix_signature
+    body, msg_id, ts = b"{}", "mcp-res-1", str(int(time.time()))
+    public = "v1," + base64.b64encode(hmac.new(b"", f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()).decode()
+    assert not _validate_svix_signature(body, secret, msg_id, ts, public)
+
+
+def test_signer_and_validator_share_one_implementation(monkeypatch):
+    import hermes_cli.webhook
+    from gateway.platforms.webhook import _validate_svix_signature
+    monkeypatch.setattr(hermes_cli.webhook, "standard_webhooks_digest", lambda *a: "SHARED")
+    assert subs._sign("s", "id", "1", b"") == "v1,SHARED"
+    assert _validate_svix_signature(b"", "s", "id", str(int(time.time())), "v1,SHARED")
+
+
+def test_a_blank_secret_fails_the_delivery_without_retrying(monkeypatch, caplog):
+    listener = Listener(202)
+    try:
+        with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+            assert post(monkeypatch, listener.url, "whsec_") is False
+    finally:
+        listener.close()
+    assert listener.requests == []
+    assert "not retrying" in caplog.text
+
+
+def test_the_loopback_post_ignores_proxy_settings(monkeypatch):
+    proxy, listener = Listener(202), Listener(202)
+    for var in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(var, f"http://127.0.0.1:{proxy.server.server_port}")
+    for var in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen's cached opener read the env earlier
+    try:
+        assert post(monkeypatch, listener.url, new_secret()) is True
+    finally:
+        proxy.close()
+        listener.close()
+    assert proxy.requests == [] and len(listener.requests) == 1
 
 
 # ---- the tools ----

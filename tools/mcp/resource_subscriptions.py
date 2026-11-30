@@ -22,16 +22,15 @@ its own. So that one update starts one run, a per-home, per-server lock elects o
 subscriptions; the others retry the lock and take over when that process exits. Each new session
 (connect or reconnect) resubscribes every stored route.
 
-Known gaps: an update is dropped when the gateway stays unreachable past the retries, or when the
+Known gaps: an update is dropped when the gateway stays unreachable past the retries, when the route's
+secret is one the shared Standard Webhooks signer refuses (blank or undecodable; not retried), or when the
 session ends while the update is still being debounced (the server only notifies on change).
 """
 
 import asyncio
-import base64
 import concurrent.futures
 import contextlib
 import hashlib
-import hmac
 import http.client
 import json
 import logging
@@ -84,6 +83,9 @@ _wakers = _routes.Wakers()
 # which every server, the events client and sampling share.
 _post_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _gateway_down_until: dict[str, float] = {}
+# The listener is the gateway on this host: never send the signed body and headers through a proxy
+# that http_proxy / all_proxy name (urlopen's default opener honours them).
+_loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def resource_subscriptions_enabled(config: dict) -> bool:
@@ -511,21 +513,24 @@ async def _read_content(server, uri: str) -> tuple[str, str]:
 
 
 def _sign(secret: str, msg_id: str, timestamp: str, body: bytes) -> str:
-    """Svix / Standard Webhooks ``v1`` signature, as the webhook adapter's ``_validate_svix_signature``
-    verifies it."""
-    key = base64.b64decode(secret.removeprefix("whsec_")) if secret.startswith("whsec_") else secret.encode()
-    digest = hmac.new(key, msg_id.encode() + b"." + timestamp.encode() + b"." + body, hashlib.sha256).digest()
-    return "v1," + base64.b64encode(digest).decode()
+    """Svix / Standard Webhooks ``v1`` signature, by the signer the webhook adapter's
+    ``_validate_svix_signature`` verifies with. ValueError for a blank or undecodable secret."""
+    return "v1," + _webhook.standard_webhooks_digest(secret, msg_id, timestamp, body)
 
 
 def _post_once(url: str, secret: str, msg_id: str, body: bytes) -> tuple[str, Any]:
-    """One signed POST: ("ok", status), ("refused", reason), ("retry", reason) or ("fail", reason)."""
+    """One signed POST: ("ok", status), ("refused", reason), ("retry", reason) or ("fail", reason).
+    A secret the signer refuses is a "fail": no request is sent, and retrying can't help."""
     timestamp = str(int(time.time()))
+    try:
+        signature = _sign(secret, msg_id, timestamp, body)
+    except ValueError as exc:
+        return "fail", f"route secret unusable: {exc}"
     request = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "webhook-id": msg_id, "webhook-timestamp": timestamp,
-        "webhook-signature": _sign(secret, msg_id, timestamp, body)})
+        "webhook-signature": signature})
     try:
-        with urllib.request.urlopen(request, timeout=_POST_TIMEOUT_S) as response:
+        with _loopback_opener.open(request, timeout=_POST_TIMEOUT_S) as response:
             return "ok", response.status
     except urllib.error.HTTPError as exc:
         return ("retry" if exc.code >= 500 or exc.code == 429 else "fail"), exc.code

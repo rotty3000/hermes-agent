@@ -1067,7 +1067,8 @@ is needed. Updates arrive over the MCP connection, and Hermes forwards each one,
 subscription's own `whsec_` secret, to the gateway's webhook listener on this machine. So:
 
 - `platforms.webhook` must be enabled and the gateway must be running. Keep the listener on
-  loopback: the forward is plain HTTP.
+  loopback: the forward is plain HTTP. It goes straight to the listener, never through a proxy that
+  `http_proxy` / `all_proxy` name.
 - Each subscription is stored as a dynamic webhook route (`hermes webhook list` shows it), which
   also gives it the listener's dedupe, rate limit (30 a minute per route by default) and delivery.
 - Server-side subscriptions belong to one MCP connection, and every Hermes process (gateway, CLI,
@@ -1078,8 +1079,9 @@ subscription's own `whsec_` secret, to the gateway's webhook listener on this ma
 - Every new connection resubscribes all stored URIs. With `lazy: true` or `idle_timeout_seconds`,
   updates are missed while the connection is down.
 - An update is dropped when the gateway's listener is not running (after a refused connection,
-  forwarding pauses for 30 seconds), when it stays unreachable after three tries, or when the MCP
-  connection ends while the update is still waiting out the debounce window.
+  forwarding pauses for 30 seconds), when it stays unreachable after three tries, when the route's
+  signing secret is blank or not valid `whsec_` base64 (not retried; the listener would refuse it
+  too), or when the MCP connection ends while the update is still waiting out the debounce window.
 - Background requests to the server (subscribe, unsubscribe, the re-read) time out after 30 seconds,
   so a hung server can't hold up the server's other tool calls.
 

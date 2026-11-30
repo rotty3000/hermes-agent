@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import hashlib
 import hmac
 import json
@@ -48,6 +47,7 @@ from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
 from gateway.webhook_targets import is_dispatchable_target, is_known_platform as _is_known_platform
+from hermes_cli import webhook as _webhook_store
 from persistence import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -172,27 +172,19 @@ def check_webhook_requirements() -> bool:
 
 
 def _validate_svix_signature(body: bytes, secret: str, msg_id: str, timestamp: str, signature_header: str) -> bool:
-    """Svix-compatible signatures (AgentMail): base64 HMAC-SHA256 of "{id}.{timestamp}.{body}"."""
+    """Svix-compatible signatures (AgentMail): base64 HMAC-SHA256 of "{id}.{timestamp}.{body}", computed
+    by the signer the MCP resource-subscription client sends with (``standard_webhooks_digest``)."""
     if not (msg_id and timestamp and signature_header and secret):
         return False
     if not _timestamp_fresh(timestamp, "[webhook] Svix signature timestamp outside replay window"):
         return False
-    if secret.startswith("whsec_"):
-        try:
-            key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
-        except (binascii.Error, ValueError):
-            logger.debug("[webhook] Invalid whsec_ Svix signing secret")
-            return False
-        # "whsec_" alone decodes to b"": a public HMAC key, same as a blank secret. HMAC zero-pads the
-        # key, so an all-NUL key signs exactly like b"" and is refused with it.
-        if not key.strip(b"\x00 \t\r\n\x0b\x0c"):
-            return False
-    else:
-        # Some providers document Svix-style headers but hand out raw shared secrets.
+    if not secret.startswith("whsec_"):
         logger.debug("[webhook] Validating Svix-style signature with raw secret")
-        key = secret.encode()
-    signed_content = msg_id.encode() + b"." + timestamp.encode() + b"." + body
-    expected = base64.b64encode(hmac.new(key, signed_content, hashlib.sha256).digest()).decode()
+    try:
+        expected = _webhook_store.standard_webhooks_digest(secret, msg_id, timestamp, body)
+    except ValueError as exc:  # undecodable, or a blank key that anyone could sign with
+        logger.debug("[webhook] Unusable Svix signing secret: %s", exc)
+        return False
     # Multiple space-separated "vN,<base64>" entries during secret rotation.
     for part in signature_header.split():
         version, _, signature = part.partition(",")

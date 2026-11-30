@@ -179,6 +179,12 @@ Events (only on servers with `events: true`):
 - `subscribe_event`
 - `unsubscribe_event`
 
+The subscribe tools refuse a `deliver` over 64 characters, a `deliver_chat_id` over 256, either one
+with line-break, control or invisible (format, bidi, tag) characters, `instructions` over 2000
+characters or with control or invisible characters other than line breaks and tabs, and a resource
+`uri` with line-break, control or invisible characters. See
+[MCP Events](../user-guide/features/mcp.md#mcp-events-experimental).
+
 ### Disable resources
 
 ```yaml

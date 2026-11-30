@@ -357,13 +357,13 @@ def _consent_error(server_name: str, args: dict) -> Optional[str]:
     every time (fail closed), whatever the server's trust tier. The prompt shows the whole standing
     contract: the event, its arguments, the instructions each run follows, and where results go."""
     return _routes.consent_error(
-        question=f"Subscribe to MCP event '{args['name']}' from server '{server_name}'? Each event starts an "
-                 f"unattended agent run that follows the instructions below and sends its result to "
+        question=f"Subscribe to MCP event '{_routes.visible(args['name'])}' from server '{server_name}'? Each event "
+                 f"starts an unattended agent run that follows the instructions below and sends its result to "
                  f"{_routes.deliver_target(args)}.",
         detail=f"Instructions: {args.get('instructions') or 'Summarize what happened.'}\n"
                f"Arguments: {json.dumps(args.get('arguments') or {})[:500]}",
         surface=f"mcp-events/{server_name}", title=f"MCP server '{server_name}' event subscription",
-        what="event subscription")
+        what="event subscription", deliver_chat_id=args.get("deliver_chat_id"))
 
 
 def _event_args_error(args: dict, *, needs_name: bool = True, delivery: bool = False) -> Optional[str]:

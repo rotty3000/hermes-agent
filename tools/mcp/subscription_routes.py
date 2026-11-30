@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import secrets
+import unicodedata
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional
 
@@ -23,6 +24,7 @@ from hermes_cli import webhook as _webhook
 from tools.mcp.errors import _TOOL_CALL_STATUSES
 from tools.mcp.models import _check_call_admission
 from tools.registry import tool_error
+from utils.text import strip_tool_metadata_text
 
 logger = logging.getLogger("tools.mcp.client")
 
@@ -53,28 +55,76 @@ def load_routes(server_name: str, block_key: str) -> dict[str, dict]:
     return server_routes(_webhook._load_subscriptions(), server_name, block_key)
 
 
+# Short single-line fields the approval prompt shows: a long or multi-line value could push the
+# "sends its result to ..." disclosure out of view or forge a second one.
+MAX_FIELD_CHARS = {"deliver": 64, "deliver_chat_id": 256}
+
+
+def is_invisible(ch: str) -> bool:
+    """Format characters (zero-width, bidi embedding/override/isolate, soft hyphen, BOM) and the
+    plane-14 tag block: they render as nothing or reorder what is shown, but the model sees them."""
+    return unicodedata.category(ch) == "Cf" or "\U000e0000" <= ch <= "\U000e007f"
+
+
+def strip_invisible(text: str) -> str:
+    """*text* without invisible characters (``is_invisible``), for server-sent text we can't refuse."""
+    text = strip_tool_metadata_text(text)
+    return "".join(ch for ch in text if not is_invisible(ch))
+
+
+def visible(text: str) -> str:
+    """*text* for a prompt the user approves: every non-printable character escaped the way
+    ``repr`` writes it, so what the user reads is what is approved."""
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
+def code_span(text: str) -> str:
+    """*text* as a Markdown code span its own backticks can't close."""
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def subscribe_args_error(args: dict) -> Optional[str]:
-    """Validation of the delivery arguments both subscribe tools take, run before the user is asked."""
+    """Validation of the delivery arguments both subscribe tools take, run before the user is asked.
+    ``deliver`` and ``deliver_chat_id`` are short and single-line, with no control or invisible
+    characters; ``instructions`` may span lines but carries no other control or invisible characters."""
     instructions = args.get("instructions")
     if instructions is not None and not isinstance(instructions, str):
         return "'instructions' must be a string"
-    if isinstance(instructions, str) and len(instructions) > MAX_INSTRUCTIONS_CHARS:
-        return f"'instructions' is limited to {MAX_INSTRUCTIONS_CHARS} characters"
-    for key in ("deliver", "deliver_chat_id"):
-        if args.get(key) is not None and not isinstance(args[key], str):
+    if isinstance(instructions, str):
+        if len(instructions) > MAX_INSTRUCTIONS_CHARS:
+            return f"'instructions' is limited to {MAX_INSTRUCTIONS_CHARS} characters"
+        if any(is_invisible(ch) or (unicodedata.category(ch) == "Cc" and ch not in "\n\t") for ch in instructions):
+            return "'instructions' must not contain control or invisible characters (line breaks and tabs are fine)"
+    for key, limit in MAX_FIELD_CHARS.items():
+        value = args.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
             return f"'{key}' must be a string"
+        if len(value) > limit:
+            return f"'{key}' is limited to {limit} characters"
+        if any(is_invisible(ch) or unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
+            return f"'{key}' must not contain control, line-break or invisible characters"
     return None
 
 
 def deliver_target(args: dict) -> str:
-    """How the approval prompt names where each run's result goes."""
-    deliver = args.get("deliver") or "log"
-    return f"'{deliver}' chat {args['deliver_chat_id']}" if args.get("deliver_chat_id") else f"'{deliver}'"
+    """How the approval prompt names where each run's result goes; the chat, when there is one, is
+    named last in the prompt (``consent_error(deliver_chat_id=...)``)."""
+    deliver = visible(args.get("deliver") or "log")
+    return f"'{deliver}' (the chat named at the end)" if args.get("deliver_chat_id") else f"'{deliver}'"
 
 
-def consent_error(*, question: str, detail: str, surface: str, title: str, what: str) -> Optional[str]:
+def consent_error(*, question: str, detail: str, surface: str, title: str, what: str,
+                  deliver_chat_id: Optional[str] = None) -> Optional[str]:
     """Ask the user to approve a standing trigger for unattended runs, every time and fail closed.
-    None when approved; otherwise the tool error to return. *what* names the subscription kind."""
+    None when approved; otherwise the tool error to return. *what* names the subscription kind.
+    *deliver_chat_id* ends the question, in a code span, so nothing after it can pass for part of it."""
+    if deliver_chat_id:
+        question = f"{question} Chat: {code_span(visible(deliver_chat_id))}"
     try:
         answer = _approval_prompt.request_elicitation_consent(question, detail, surface=surface, title=title)
     except Exception as exc:

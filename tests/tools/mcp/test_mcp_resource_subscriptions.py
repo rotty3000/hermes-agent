@@ -483,6 +483,67 @@ def test_a_uri_with_line_breaks_is_refused():
     assert "line-break" in (subs._args_error({"uri": "mock://a\nb"}) or "")
 
 
+_INVISIBLE = ("\u200b", "\ufeff", "\u00ad", "\u202e", "\u2066", "\U000E0041", "\U000E0001", "\U000E007F")
+
+
+@pytest.mark.parametrize("ch", _INVISIBLE)
+@pytest.mark.parametrize("factory", ["_make_subscribe_resource_handler", "_make_unsubscribe_resource_handler"])
+def test_a_uri_with_invisible_characters_is_refused_before_asking(home, monkeypatch, factory, ch):
+    monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                        lambda *a, **k: pytest.fail("asked for approval"))
+    result = call_tool(monkeypatch, getattr(subs, factory), tool_server(), {"uri": f"mock://docs/a{ch}b"})
+    assert "invisible" in result["error"] and routes(home) == {}
+
+
+def test_the_approval_shows_non_printable_uri_characters_escaped(monkeypatch):
+    asked = []
+    monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                        lambda message, detail, **k: asked.append(message) or "accept")
+    assert subs._consent_error("mock", {"uri": "mock://a\u202eb\xa0c\u200bd"}, modern=False) is None
+    assert "mock://a\\u202eb\\xa0c\\u200bd" in asked[0] and "\u202e" not in asked[0]
+
+
+_SERVER_INVISIBLE = "\u202e\u2066\u200b\U000E0041\U000E0001"
+
+
+class PlainSession(FakeSession):
+    async def read_resource(self, uri):
+        self.reads.append(uri)
+        return SimpleNamespace(contents=[SimpleNamespace(text="body", blob=None)])
+
+
+@pytest.mark.parametrize("updated", [
+    ["mock://docs\u202e/a\u200b"],  # one change: its own URI is read and named in the header
+    ["mock://docs\u202e/a\u2066", "mock://docs\u202e/b\U000E0041", "mock://docs\u202e/c\U000E0001"],  # listed
+], ids=["read_uri", "changed"])
+def test_server_sent_uris_reach_the_payload_without_invisible_characters(home, posted, updated):
+    owner = "mock://docs\u202e"  # a route stored before validation, or written by another tool
+    name = store_route("mock", owner)
+    routes_now = routes(home)
+    routes_now[name]["mcp_resource"]["scope"] = "subtree"
+    (home / "webhook_subscriptions.json").write_text(json.dumps(routes_now))
+
+    async def scenario():
+        server = fake_server()
+        server.session = PlainSession()
+        state = holding_state(server, modern=True, subscribed_uris=(owner,))
+        try:
+            for uri in updated:
+                subs.handle_resource_updated(server, uri)
+            await async_wait_until(lambda: posted and not state.flushing, timeout=5)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    (_, payload), = posted
+    header = payload["data"].split("\n\n", 1)[0]
+    shown = [payload["subscribed_uri"], *payload["changed_uris"], header]
+    assert payload["subscribed_uri"] == "mock://docs"
+    assert len(payload["changed_uris"]) == len(updated)
+    assert not [ch for text in shown for ch in text if ch in _SERVER_INVISIBLE]
+    assert ("Changed: " in header) is (len(updated) > 1)
+
+
 def test_a_refused_subscribe_leaves_no_route(home):
     class Refusing:
         protocol_version = "2025-11-25"

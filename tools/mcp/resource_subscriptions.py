@@ -115,8 +115,11 @@ def _owning_uri(uri: str, subscribed, *, allow_sub_resources: bool) -> Optional[
 
 
 def _clean_text(text: str, limit: int) -> str:
-    """One line of printable text: control and line/paragraph separator characters become spaces."""
-    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in text)
+    """One line of text for the prompt, from a server-named URI: invisible characters (format, bidi and
+    tag characters, ``_routes.strip_invisible``) are dropped, and control and line/paragraph separator
+    characters become spaces."""
+    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch
+                      for ch in _routes.strip_invisible(text))
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
@@ -441,11 +444,12 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
     # One changed URI: read it. Several sub-resources at once: read the subscribed one and list them.
     read_uri = next(iter(changed)) if len(changed) == 1 else owner
     content, note = await _read_content(server, read_uri)
-    listed = sorted(changed)[:_MAX_CHANGED_URIS]
+    # Every URI below was named by the server: cleaned (_clean_text) before it reaches the payload.
+    listed = [_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in sorted(changed)[:_MAX_CHANGED_URIS]]
     header = [f"Resource: {_clean_text(read_uri, _MAX_NOTIFIED_URI_CHARS)}"]
     if len(changed) > 1:
         more = f" (and {len(changed) - len(listed)} more)" if len(changed) > len(listed) else ""
-        header.append("Changed: " + ", ".join(_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in listed) + more)
+        header.append("Changed: " + ", ".join(listed) + more)
     data = _fenced("\n".join(header) + "\n\n" + content)
     digest = hashlib.sha256(data.encode()).hexdigest()
     if not note and state.last_forwarded.get(owner) == digest:
@@ -565,8 +569,10 @@ def _args_error(args: dict) -> Optional[str]:
         return "Missing required parameter 'uri'"
     if len(uri) > _MAX_URI_CHARS:
         return f"'uri' is limited to {_MAX_URI_CHARS} characters"
-    if _clean_text(uri, _MAX_URI_CHARS) != uri:
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in uri):
         return "'uri' must not contain control or line-break characters"
+    if any(_routes.is_invisible(ch) for ch in uri):
+        return "'uri' must not contain invisible (format, bidi or tag) characters"
     return _routes.subscribe_args_error(args)
 
 
@@ -586,14 +592,14 @@ def _consent_error(server_name: str, args: dict, *, modern: bool) -> Optional[st
     show the whole contract."""
     scope = " (and, as this server's protocol allows, any resource under it)" if modern else ""
     return _routes.consent_error(
-        question=f"Subscribe to MCP resource {args['uri']}{scope} on server '{server_name}'? Until you "
+        question=f"Subscribe to MCP resource {_routes.visible(args['uri'])}{scope} on server '{server_name}'? Until you "
                  f"unsubscribe, including after restarts, each update starts an unattended agent run that "
                  f"receives up to {_MAX_CONTENT_CHARS:,} characters of the resource's content from the server, "
                  f"follows the instructions below and sends its result to {_routes.deliver_target(args)}. The "
                  "run can search and fetch web pages, so treat the server as able to influence what it does.",
         detail=f"Instructions: {args.get('instructions') or 'Summarize what changed.'}",
         surface=f"mcp-resources/{server_name}", title=f"MCP server '{server_name}' resource subscription",
-        what="resource subscription")
+        what="resource subscription", deliver_chat_id=args.get("deliver_chat_id"))
 
 
 def _subscribe_gate(server_name: str, server, args: dict) -> Optional[str]:

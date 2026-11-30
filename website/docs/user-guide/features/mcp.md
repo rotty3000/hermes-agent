@@ -986,10 +986,15 @@ The server then gets three more utility tools:
 
 - `list_event_types`: the event types the server offers, and your current subscriptions to them
 - `subscribe_event`: subscribe with the event's arguments, what to do when it arrives
-  (`instructions`, up to 2000 characters) and where each run's result goes (`deliver`,
-  `deliver_chat_id`). You are asked to approve every subscription, since it starts unattended agent
-  runs; the approval shows the instructions and the destination in full.
+  (`instructions`, up to 2000 characters) and where each run's result goes (`deliver`, up to 64
+  characters, and `deliver_chat_id`, up to 256). You are asked to approve every subscription, since it
+  starts unattended agent runs; the approval shows the instructions and the destination in full, with
+  the chat last, in a code span.
 - `unsubscribe_event`: cancel a subscription
+
+`deliver` and `deliver_chat_id` are refused when they contain line breaks, control characters or
+invisible (format, bidi or tag) characters; `instructions` may span lines but is refused for the
+others. That way nothing in them can push the destination out of view in the approval or forge it.
 
 Each subscription is stored as a dynamic webhook route (`hermes webhook list` shows it) with its own
 `whsec_` signing secret; the grant and the replay cursor are kept beside it in
@@ -1029,9 +1034,14 @@ Servers whose capabilities declare `resources.subscribe` then get two more utili
 
 - `subscribe_resource`: watch one exact resource URI, with what to do when it changes
   (`instructions`, up to 2000 characters) and where each run's result goes (`deliver`,
-  `deliver_chat_id`). You are asked to approve every subscription, since it starts unattended agent
-  runs; the approval shows the URI, the instructions, the destination, and what the run receives.
+  `deliver_chat_id`; limits as for `subscribe_event` above). You are asked to approve every
+  subscription, since it starts unattended agent runs; the approval shows the URI (any non-printable
+  character escaped, e.g. `\xa0`), the instructions, the destination, and what the run receives.
 - `unsubscribe_resource`: stop watching it
+
+A URI with line breaks, control characters or invisible (format, bidi or tag) characters is refused.
+URIs the server names in its updates can't be refused, so those characters are removed from them
+before they reach the run's prompt.
 
 Each update starts a run whose prompt carries the URI and the resource's new content, re-read right
 after the notification (up to 16,000 characters of text, with a note when cut; binary parts are left

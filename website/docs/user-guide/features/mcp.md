@@ -1080,12 +1080,20 @@ subscription's own `whsec_` secret, to the gateway's webhook listener on this ma
   `$HERMES_HOME/runtime/mcp_resource_subscriptions/`, so an update starts one run. When it exits,
   another process takes over within about 15 seconds and resubscribes; a subscription made in a
   process that does not hold them is picked up within about 10 seconds.
-- Every new connection resubscribes all stored URIs. With `lazy: true` or `idle_timeout_seconds`,
-  updates are missed while the connection is down.
+- Every new connection resubscribes all stored URIs, and so does a 2026-era stream re-opened after
+  a drop. The server only notifies on change, so Hermes then re-reads each URI once and starts a
+  run if its content differs from what the last run got; a URI's first subscribe only records it.
+  So a change made while nothing was subscribed (the connection down, including with `lazy: true`
+  or `idle_timeout_seconds`, or between one process exiting and another taking over) arrives late,
+  as one run with the current content. What the last run got is recorded next to the lock
+  (`<server>.seen.json`). The re-read covers the subscribed URI's own text only: changes under a
+  subscription that covers the resources below its URI, changes to binary content, and changes undone
+  before the URI is subscribed again are not caught up.
 - An update is dropped when the gateway's listener is not running (after a refused connection,
   forwarding pauses for 30 seconds), when it stays unreachable after three tries, when the route's
   signing secret is blank or not valid `whsec_` base64 (not retried; the listener would refuse it
   too), or when the MCP connection ends while the update is still waiting out the debounce window.
+  The next resubscribe's re-read resends it if the content still differs.
 - Background requests to the server (subscribe, unsubscribe, the re-read) time out after 30 seconds,
   so a hung server can't hold up the server's other tool calls.
 

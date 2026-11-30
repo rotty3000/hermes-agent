@@ -22,9 +22,18 @@ its own. So that one update starts one run, a per-home, per-server lock elects o
 subscriptions; the others retry the lock and take over when that process exits. Each new session
 (connect or reconnect) resubscribes every stored route.
 
+The server only notifies on change, so whenever a URI is (re)subscribed (a 2025-era subscribe, a
+2026-07-28 stream acknowledged after a drop, a new session, a takeover) the holder re-reads it once and
+forwards it if its content differs from what was last forwarded. The digest of that content is kept
+per server beside the lock (``<server>.seen.json``, written only by the holder), so a takeover by
+another process compares against it too. A URI's first subscribe only records it.
+
 Known gaps: an update is dropped when the gateway stays unreachable past the retries, when the route's
 secret is one the shared Standard Webhooks signer refuses (blank or undecodable; not retried), or when the
-session ends while the update is still being debounced (the server only notifies on change).
+session ends while the update is still being debounced; the catch-up then resends it if the content still
+differs, as one run with the current content. The catch-up compares only the subscribed URI's own text
+(and the count of binary parts), so it misses changes to the resources under a ``subtree`` subscription,
+to binary content, and changes that were undone before the URI was subscribed again.
 """
 
 import asyncio
@@ -51,6 +60,7 @@ from tools.mcp import subscription_routes as _routes
 from tools.mcp.errors import mcp_error_dict
 from tools.mcp.models import _parse_boolish
 from tools.registry import tool_error
+from utils import atomic_json_write, read_json_or_empty
 from utils.text import strip_unicode_tags
 
 logger = logging.getLogger("tools.mcp.client")
@@ -77,6 +87,7 @@ _LISTEN_CONFIRM_S = 10.0
 _LISTEN_BACKOFF_S = 2.0
 _LISTEN_BACKOFF_MAX_S = 300.0
 _INVALID_PARAMS = -32602  # JSON-RPC
+_READ_FAILED_NOTE = " Re-reading it failed, so its content is not included."
 _POST_TIMEOUT_S = 10.0
 _POST_ATTEMPTS = 3
 # After the listener refuses a connection, skip forwarding for this long instead of retrying per update.
@@ -222,6 +233,8 @@ class _HolderLock:
         slug = _routes.ROUTE_SLUG_RE.sub("-", server_name.lower()).strip("-")[:64] or "server"
         digest = hashlib.sha256(server_name.encode()).hexdigest()[:8]
         self.path = hermes_constants.get_hermes_home() / "runtime" / "mcp_resource_subscriptions" / f"{slug}-{digest}.lock"
+        # Written only by the holder: what each subscribed URI held when last forwarded (catch-up).
+        self.seen_path = self.path.with_suffix(".seen.json")
         self._fd: Optional[int] = None
 
     @property
@@ -305,6 +318,13 @@ class _SessionState:
         # Subscribed URI -> digest of the last data forwarded, so a re-read that finds what the last
         # run already got (the update raced an earlier forward) starts no second run.
         self.last_forwarded: dict[str, str] = {}
+        # Subscribed URI -> digest of its own content as last forwarded (or, on the first subscribe,
+        # as first read), kept beside the lock so a reconnect or another process taking over can
+        # tell what changed while nothing was subscribed. ``catch_up``: the URIs whose pending
+        # forward is that comparison, not an update the server sent.
+        self.seen: dict[str, str] = {}
+        self.seen_write = asyncio.Lock()
+        self.catch_up: set[str] = set()
         # 2026-07-28 sessions: the open listen stream, the URIs it was opened for, and the URIs the
         # server refused on the last stream.
         self.listen_task: Optional[asyncio.Task] = None
@@ -333,14 +353,18 @@ async def _reconcile(server, state: _SessionState) -> None:
         # A route without the field predates it: exact URI only, as a 2025-era approval named it.
         state.subtree = {uri for uri, (_, route) in routes.items()
                          if route["mcp_resource"].get("scope") == "subtree"}
+        await _forget_seen(state, set(routes))
         await _reconcile_listen(server, state, frozenset(routes))
         return
-    for uri in sorted(await _desired(server) - state.subscribed):
+    desired = await _desired(server)
+    await _forget_seen(state, desired)
+    for uri in sorted(desired - state.subscribed):
         try:
             async with server._rpc_lock:
                 await _legacy_rpc(server.session, "subscribe_resource", uri)
             state.subscribed.add(uri)
             logger.info("MCP server '%s': subscribed to resource %s", server.name, uri)
+            _catch_up(server, state, [uri])
         except _rpc_errors() as exc:
             logger.warning("MCP server '%s': resources/subscribe %s failed: %s", server.name, uri, exc)
     # Re-read: a subscribe_resource call during the RPCs above must not be undone by a stale set.
@@ -395,7 +419,10 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
             if previous is not None:
                 previous.cancel()
                 await asyncio.gather(previous, return_exceptions=True)
+            # What the replaced stream already carried never stopped; the rest is (re)established.
+            established = honored - state.subscribed
             state.subscribed, state.refused = honored, set(desired - honored)
+            _catch_up(server, state, sorted(established))
             state.listen_failures, state.listen_failed_for = 0, None
             logger.info("MCP server '%s': listening for updates to %d resource(s)", server.name, len(honored))
             if state.refused:
@@ -483,7 +510,9 @@ async def run_subscription_loop(server) -> None:
     try:
         while True:
             event.clear()
-            if state.lock.held or await state.lock.acquire():
+            if not state.lock.held and await state.lock.acquire():
+                await _load_seen(state)  # another process may have forwarded since this one last held it
+            if state.lock.held:
                 try:
                     await _reconcile(server, state)
                 except Exception:
@@ -530,6 +559,22 @@ def handle_resource_updated(server, uri: str) -> None:
         logger.debug("MCP server '%s': resource update for %s not subscribed here (ignored)", server.name, uri)
         return
     logger.info("MCP server '%s': resource updated %s", server.name, uri)
+    state.catch_up.discard(owner)  # an update the server sent: forwarded as one, baseline or not
+    _queue(server, state, owner, uri)
+
+
+def _catch_up(server, state: _SessionState, uris) -> None:
+    """*uris* were just (re)subscribed: queue one re-read of each, forwarded only if it differs from
+    what was last forwarded, since the server notifies on change and anything that changed while
+    nothing was subscribed would otherwise never reach a run. A URI with nothing recorded (its first
+    subscribe) only records the baseline. A URI already waiting with an update needs nothing more."""
+    for uri in uris:
+        if not state.changed.get(uri):
+            state.catch_up.add(uri)
+            _queue(server, state, uri, uri)
+
+
+def _queue(server, state: _SessionState, owner: str, uri: str) -> None:
     state.changed.setdefault(owner, set()).add(uri)
     task = state.flushing.get(owner)
     if task is None or task.done():
@@ -557,6 +602,8 @@ async def _forward_updates(server, state: _SessionState, owner: str) -> None:
 
 
 async def _forward_one(server, state: _SessionState, owner: str, changed: set[str]) -> None:
+    catching_up = owner in state.catch_up and changed == {owner}
+    state.catch_up.discard(owner)
     entry = (await asyncio.to_thread(_enabled_routes, server.name)).get(owner)
     if entry is None:
         return  # unsubscribed or turned off while debouncing
@@ -568,6 +615,14 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
     # One changed URI: read it. Several sub-resources at once: read the subscribed one and list them.
     read_uri = next(iter(changed)) if len(changed) == 1 else owner
     content, note = await _read_content(server, read_uri)
+    # The subscribed URI's own content, as the catch-up compares it; None when it wasn't read.
+    seen = None if read_uri != owner or note.startswith(_READ_FAILED_NOTE) else _seen_digest(content, note)
+    if catching_up:
+        if seen is None or state.seen.get(owner, seen) == seen:
+            if seen is not None and owner not in state.seen:
+                await _record_seen(state, owner, seen)  # the first subscribe: the baseline
+            return
+        logger.info("MCP server '%s': %s changed while it was not subscribed; forwarding it", server.name, owner)
     # Every URI below was named by the server: cleaned (_clean_text) before it reaches the payload.
     listed = [_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in sorted(changed)[:_MAX_CHANGED_URIS]]
     header = [f"Resource: {_clean_text(read_uri, _MAX_NOTIFIED_URI_CHARS)}"]
@@ -586,6 +641,41 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
                "notified_at": int(time.time())}
     if await _post_update(route_name, route, payload):
         state.last_forwarded[owner] = digest
+        if seen is not None:
+            await _record_seen(state, owner, seen)
+
+
+def _seen_digest(content: str, note: str) -> str:
+    return hashlib.sha256(f"{content}\0{note}".encode()).hexdigest()
+
+
+async def _load_seen(state: _SessionState) -> None:
+    data = await asyncio.to_thread(read_json_or_empty, state.lock.seen_path)
+    state.seen = {uri: digest for uri, digest in data.items() if isinstance(digest, str)}
+
+
+async def _record_seen(state: _SessionState, uri: str, digest: str) -> None:
+    state.seen[uri] = digest
+    await _save_seen(state)
+
+
+async def _forget_seen(state: _SessionState, desired: set[str]) -> None:
+    """Drop what was recorded for URIs no longer subscribed, so subscribing one again starts from a
+    fresh baseline instead of forwarding the difference from long ago."""
+    if gone := set(state.seen) - desired:
+        for uri in gone:
+            state.seen.pop(uri, None)
+        await _save_seen(state)
+
+
+async def _save_seen(state: _SessionState) -> None:
+    # One write at a time, each of the latest snapshot: a slow earlier write can't land last.
+    async with state.seen_write:
+        snapshot = dict(state.seen)
+        try:
+            await asyncio.to_thread(atomic_json_write, state.lock.seen_path, snapshot, mode=0o600)
+        except OSError as exc:  # a read-only or full home: catch-up falls back to this session's memory
+            logger.debug("MCP resource subscriptions: could not record %s: %s", state.lock.seen_path, exc)
 
 
 async def _read_content(server, uri: str) -> tuple[str, str]:
@@ -596,7 +686,7 @@ async def _read_content(server, uri: str) -> tuple[str, str]:
             result = await asyncio.wait_for(server.session.read_resource(uri), timeout=_RPC_TIMEOUT_S)
     except _rpc_errors() as exc:
         logger.warning("MCP server '%s': re-reading updated resource %s failed: %s", server.name, uri, exc)
-        return "", " Re-reading it failed, so its content is not included."
+        return "", _READ_FAILED_NOTE
     parts, total, binary = [], 0, 0
     for block in getattr(result, "contents", None) or []:
         text = getattr(block, "text", None)
@@ -804,6 +894,7 @@ async def _subscribe_resource(server, args: dict) -> dict:
                 raise
             return {"error": error}
         state.subscribed.add(uri)
+        _catch_up(server, state, [uri])  # records the baseline a later catch-up compares against
     _wakers.wake(server.name)
     if state is not None and held and state.modern:
         confirmed = await _await_listen_confirmation(server, uri)

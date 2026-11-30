@@ -9,6 +9,7 @@ loops when a subscription changes in this process; their tools are built by
 """
 
 import asyncio
+import contextlib
 import base64
 import hashlib
 import json
@@ -30,10 +31,16 @@ ROUTE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 MAX_INSTRUCTIONS_CHARS = 2000
 
 
+def slug(name: str, limit: int) -> str:
+    """*name* lowercased, each run of characters outside ``[a-z0-9_-]`` turned into one ``-``, outer
+    dashes stripped, cut to *limit*; may be empty. Route names hold it, so it must never change."""
+    return ROUTE_SLUG_RE.sub("-", name.lower()).strip("-")[:limit]
+
+
 def route_name(prefix: str, server_name: str, identity: Any) -> str:
     """``<prefix>-<server slug>-<12 hex>``: stable for one (server, identity), safe as a URL path."""
     digest = hashlib.sha256(json.dumps([server_name, *identity], sort_keys=True).encode()).hexdigest()
-    return f"{prefix}-{ROUTE_SLUG_RE.sub('-', server_name.lower()).strip('-')[:32]}-{digest[:12]}"
+    return f"{prefix}-{slug(server_name, 32)}-{digest[:12]}"
 
 
 def new_secret() -> str:
@@ -174,19 +181,46 @@ def consent_error(*, question: str, detail: str, surface: str, title: str, what:
     return tool_error(f"The user did not approve this {what}. Do not retry without explicit user direction.")
 
 
+class Waker:
+    """One loop's registration with ``Wakers``: ``clear()`` before a pass, then ``await sleep(delay)``
+    returns after *delay* or at once when ``Wakers.wake`` was called since the clear. ``close()`` (or
+    leaving the ``with`` block) unregisters it."""
+
+    def __init__(self, wakers: "Wakers", server_name: str):
+        self.loop, self.event = asyncio.get_running_loop(), asyncio.Event()
+        self._wakers, self._server_name = wakers, server_name
+
+    def clear(self) -> None:
+        self.event.clear()
+
+    async def sleep(self, delay: float) -> None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.event.wait(), timeout=delay)
+        self.event.clear()
+
+    def close(self) -> None:
+        self._wakers.unregister(self._server_name, self)
+
+    def __enter__(self) -> "Waker":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
 class Wakers:
     """Per-server wake-up events for loops running on (possibly different) event loops, so a
     subscription made in this process is acted on at once instead of after the loop's sleep."""
 
     def __init__(self):
-        self._by_server: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        self._by_server: dict[str, set[Waker]] = {}
 
-    def register(self, server_name: str) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
-        waker = (asyncio.get_running_loop(), asyncio.Event())
+    def register(self, server_name: str) -> Waker:
+        waker = Waker(self, server_name)
         self._by_server.setdefault(server_name, set()).add(waker)
         return waker
 
-    def unregister(self, server_name: str, waker) -> None:
+    def unregister(self, server_name: str, waker: Waker) -> None:
         wakers = self._by_server.get(server_name)
         if wakers is not None:
             wakers.discard(waker)
@@ -194,5 +228,5 @@ class Wakers:
                 self._by_server.pop(server_name, None)
 
     def wake(self, server_name: str) -> None:
-        for loop, event in list(self._by_server.get(server_name, ())):
-            loop.call_soon_threadsafe(event.set)
+        for waker in list(self._by_server.get(server_name, ())):
+            waker.loop.call_soon_threadsafe(waker.event.set)

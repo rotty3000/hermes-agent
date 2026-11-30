@@ -11,7 +11,6 @@ the server task keeps every route's subscription alive with :func:`run_refresh_l
 """
 
 import asyncio
-import contextlib
 import json
 import logging
 import time
@@ -239,13 +238,11 @@ async def refresh_server_subscriptions(server, *, force: bool,
 
 async def run_refresh_loop(server) -> None:
     """Keep this server's event subscriptions alive for the life of one session (cancelled with it)."""
-    waker = _refresh_wakers.register(server.name)
-    wake = waker[1]
     failures: dict[str, tuple[int, float]] = {}
     force = True
-    try:
+    with _refresh_wakers.register(server.name) as waker:
         while True:
-            wake.clear()
+            waker.clear()
             try:
                 next_due = await refresh_server_subscriptions(server, force=force, failures=failures)
             except Exception as exc:
@@ -254,10 +251,7 @@ async def run_refresh_loop(server) -> None:
                 next_due = time.time() + _REFRESH_MIN_SLEEP_S
             force = False
             delay = min(_REFRESH_MAX_SLEEP_S, max(_REFRESH_MIN_SLEEP_S, next_due - time.time()))
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=delay)
-    finally:
-        _refresh_wakers.unregister(server.name, waker)
+            await waker.sleep(delay)
 
 
 def start_refresh_task(server) -> Optional[asyncio.Task]:

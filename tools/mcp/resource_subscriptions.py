@@ -225,14 +225,8 @@ def _replace_route(route_name: str, route: Optional[dict], expected: object) -> 
     ``SubscriptionMutationConflict`` when the route changed in between."""
     if route is not None:
         _webhook._replace_subscription(route_name, route, expected)
-        return
-
-    def remove(subscriptions: dict) -> None:
-        if subscriptions.get(route_name) != expected:
-            raise _webhook.SubscriptionMutationConflict(
-                f"Webhook subscription '{route_name}' changed concurrently; retry the operation.")
-        subscriptions.pop(route_name, None)
-    _webhook._mutate_subscriptions(remove)
+    else:
+        _webhook._remove_subscription(route_name, expected)
 
 
 # ---- the per-server holder lock ----
@@ -242,7 +236,7 @@ class _HolderLock:
     held for the life of one session. The OS releases it if the process dies."""
 
     def __init__(self, server_name: str):
-        slug = _routes.ROUTE_SLUG_RE.sub("-", server_name.lower()).strip("-")[:64] or "server"
+        slug = _routes.slug(server_name, 64) or "server"
         digest = hashlib.sha256(server_name.encode()).hexdigest()[:8]
         self.path = hermes_constants.get_hermes_home() / "runtime" / "mcp_resource_subscriptions" / f"{slug}-{digest}.lock"
         # Written only by the holder: what each subscribed URI held when last forwarded (catch-up).
@@ -521,10 +515,9 @@ async def run_subscription_loop(server) -> None:
     state = _SessionState(server.name, modern=is_modern_session(server.session))
     server._resource_subscription_state = state
     waker = _wakers.register(server.name)
-    event = waker[1]
     try:
         while True:
-            event.clear()
+            waker.clear()
             if not state.lock.held and await state.lock.acquire():
                 await _load_seen(state)  # another process may have forwarded since this one last held it
             if state.lock.held:
@@ -535,8 +528,7 @@ async def run_subscription_loop(server) -> None:
                 delay = _ROUTE_POLL_S
             else:
                 delay = _LEADER_RETRY_S
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(event.wait(), timeout=delay)
+            await waker.sleep(delay)
     finally:
         tasks = [t for t in (*state.flushing.values(), state.listen_task) if t is not None]
         for task in tasks:
@@ -545,7 +537,7 @@ async def run_subscription_loop(server) -> None:
         state.lock.release()
         if server._resource_subscription_state is state:  # a teardown that overran: the next session's is not ours
             server._resource_subscription_state = None
-        _wakers.unregister(server.name, waker)
+        waker.close()
 
 
 def start_subscription_task(server) -> Optional[asyncio.Task]:

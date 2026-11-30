@@ -136,6 +136,19 @@ def _replace_subscription(name: str, route: dict, expected: object) -> dict:
     return _mutate_subscriptions(replace)
 
 
+def _remove_subscription(name: str, expected: object) -> None:
+    """CAS-remove one route: only while it still equals *expected* (the record last read), so a
+    concurrent change (a dashboard disable, another process's resubscribe) is never discarded."""
+    def remove(subscriptions: dict[str, dict]) -> None:
+        if subscriptions.get(name, _MISSING_SUBSCRIPTION) != expected:
+            raise SubscriptionMutationConflict(
+                f"Webhook subscription '{name}' changed concurrently; retry the operation."
+            )
+        subscriptions.pop(name, None)
+
+    _mutate_subscriptions(remove)
+
+
 def _get_webhook_config() -> dict:
     """Load webhook platform config. Returns {} if not configured."""
     try:

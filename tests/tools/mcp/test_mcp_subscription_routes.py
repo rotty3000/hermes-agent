@@ -169,3 +169,56 @@ def test_a_tool_call_with_a_hidden_uri_character_is_refused_before_asking(tmp_pa
     for ch in ALWAYS_INVISIBLE.values():
         result = json.loads(handlers._make_subscribe_resource_handler("mock", 30)({"uri": f"mock://a{ch}b"}))
         assert "invisible" in result["error"]
+
+
+# ---- shared helpers (quad D6, D7) ----
+
+@pytest.mark.parametrize("name,limit,expected", [
+    ("My Server", 32, "my-server"), ("--A__b..c--", 32, "a__b-c"), ("x" * 80, 64, "x" * 64),
+    ("Ünïcode/Ser ver", 32, "n-code-ser-ver"), ("...", 32, ""),
+])
+def test_slug(name, limit, expected):
+    assert routes.slug(name, limit) == expected
+
+
+def test_route_names_and_the_holder_lock_use_the_slug(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    name = "My Server/" + "x" * 80
+    assert routes.route_name("mcp", name, ("e",)).startswith(f"mcp-{routes.slug(name, 32)}-")
+    assert subs._HolderLock(name).path.name.startswith(f"{routes.slug(name, 64)}-")
+    assert subs._HolderLock("...").path.name.startswith("server-")
+
+
+def test_a_waker_handle_wakes_its_sleep_at_once():
+    wakers = routes.Wakers()
+
+    async def scenario():
+        with wakers.register("srv") as handle:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            loop.call_later(0.05, wakers.wake, "srv")
+            await handle.sleep(30)
+            woke_after = loop.time() - started
+            await handle.sleep(0.01)  # cleared by the sleep that saw it: the next one times out
+            assert not handle.event.is_set()
+        return woke_after, wakers._by_server
+
+    woke_after, left = asyncio.run(scenario())
+    assert woke_after < 5 and left == {}
+
+
+def test_a_wake_during_a_pass_ends_the_next_sleep():
+    """``clear`` before the pass, as both loops do: a wake while the pass runs is not lost."""
+    wakers = routes.Wakers()
+
+    async def scenario():
+        with wakers.register("srv") as handle:
+            handle.clear()
+            wakers.wake("srv")  # during the pass
+            await asyncio.sleep(0)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await handle.sleep(30)
+            return loop.time() - started
+
+    assert asyncio.run(scenario()) < 5

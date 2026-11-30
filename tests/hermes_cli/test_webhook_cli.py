@@ -248,6 +248,38 @@ class TestRemove:
         assert "keep" in subs
         assert "drop" not in subs
 
+class TestCompareAndSwap:
+    """``_replace_subscription`` and ``_remove_subscription``: a change based on a stale read conflicts."""
+
+    def test_remove_drops_the_route_it_last_read(self):
+        from hermes_cli.webhook import _remove_subscription
+        _mutate_subscriptions(lambda s: s.update(r={"prompt": "x"}, other={"prompt": "y"}))
+        _remove_subscription("r", {"prompt": "x"})
+        assert _load_subscriptions() == {"other": {"prompt": "y"}}
+
+    @pytest.mark.parametrize("current", [{"prompt": "x", "enabled": False}, None], ids=["changed", "gone"])
+    def test_remove_conflicts_when_the_route_changed(self, current):
+        from hermes_cli.webhook import SubscriptionMutationConflict, _remove_subscription
+        if current is not None:
+            _mutate_subscriptions(lambda s: s.update(r=current))
+        with pytest.raises(SubscriptionMutationConflict,
+                           match="Webhook subscription 'r' changed concurrently; retry the operation."):
+            _remove_subscription("r", {"prompt": "x"})
+        assert _load_subscriptions() == ({"r": current} if current is not None else {})
+
+    def test_replace_and_remove_word_a_conflict_alike(self):
+        from hermes_cli.webhook import (_MISSING_SUBSCRIPTION, SubscriptionMutationConflict,
+                                        _remove_subscription, _replace_subscription)
+        _mutate_subscriptions(lambda s: s.update(r={"prompt": "now"}))
+        messages = []
+        for change in (lambda: _replace_subscription("r", {"prompt": "new"}, _MISSING_SUBSCRIPTION),
+                       lambda: _remove_subscription("r", {"prompt": "then"})):
+            with pytest.raises(SubscriptionMutationConflict) as excinfo:
+                change()
+            messages.append(str(excinfo.value))
+        assert messages[0] == messages[1]
+
+
 class TestPersistence:
 
     def test_corrupted_file(self):

@@ -1118,7 +1118,9 @@ subscription's own `whsec_` secret, to the gateway's webhook listener on this ma
   forwarding pauses for 30 seconds), when it stays unreachable after three tries, when the route's
   signing secret is blank or not valid `whsec_` base64 (not retried; the listener would refuse it
   too), or when the MCP connection ends while the update is still waiting out the debounce window.
-  The next resubscribe's re-read resends it if the content still differs.
+  The next resubscribe's re-read resends it if the content still differs. An update whose delivery
+  was already under way when the connection ended gets that one try only: if it fails, it is not
+  resent.
 - Background requests to the server (subscribe, unsubscribe, the re-read) time out after 30 seconds,
   so a hung server can't hold up the server's other tool calls.
 

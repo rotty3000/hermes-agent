@@ -12,11 +12,13 @@ import pytest
 
 from tests.tools.mcp.test_mcp_resource_subscriptions.support import (
     URI,
-    _held_state,
     _ignore_cancels,
     _lock_is_free,
     _slow_to_cancel,
+    _streams_alive,
     fake_server,
+    start_holding_loop,
+    stop_loop,
 )
 from tests.waiting import async_wait_until
 from tools.mcp import resource_subscriptions as subs
@@ -160,9 +162,7 @@ def test_the_loop_lets_go_of_the_lock_only_after_an_in_flight_seen_write(home, m
     async def scenario():
         server = fake_server()
         server._config["resource_subscriptions"] = True
-        task = asyncio.create_task(subs.run_subscription_loop(server))
-        state = await async_wait_until(lambda: _held_state(server), timeout=5)
-        assert state is not None
+        task, state = await start_holding_loop(server)
 
         def slow_write(path, data, **kwargs):
             entered.set()
@@ -203,8 +203,7 @@ def test_a_second_cancel_during_the_teardown_still_lets_go_of_the_lock(home, mon
         monkeypatch.setattr(subs, "_reconcile", reconcile)
         server = fake_server()
         server._config["resource_subscriptions"] = True
-        task = asyncio.create_task(subs.run_subscription_loop(server))
-        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        task, state = await start_holding_loop(server)
         await async_wait_until(lambda: state.flushing or state.streams, timeout=5)
         task.cancel()
         await cancelled.wait()  # the teardown is ending the stubborn task
@@ -242,8 +241,7 @@ def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budg
         monkeypatch.setattr(subs, "_reconcile", reconcile)
         server = fake_server()
         server._config["resource_subscriptions"] = True
-        task = asyncio.create_task(subs.run_subscription_loop(server))
-        state = await async_wait_until(lambda: _held_state(server), timeout=5)
+        task, state = await start_holding_loop(server)
         await async_wait_until(lambda: state.streams, timeout=5)
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -254,10 +252,8 @@ def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budg
             assert task.done(), "the teardown waited on the stream past the transport's cap"
             assert took < subs._TEARDOWN_BUDGET_S + 1.0 and not stubborn.done()
             assert not state.lock.held
-            following = asyncio.create_task(subs.run_subscription_loop(server))
-            await async_wait_until(lambda: _held_state(server), timeout=5)
-            following.cancel()
-            await asyncio.gather(following, return_exceptions=True)
+            following, _state = await start_holding_loop(server)
+            await stop_loop(following)
         finally:
             unstick.set()
             await stubborn
@@ -266,6 +262,27 @@ def test_a_stream_that_ignores_its_cancel_cannot_hold_the_teardown_past_its_budg
         asyncio.run(scenario())
     lingering = [r for r in caplog.records if "left to end on their own" in r.getMessage()]
     assert len(lingering) == 1
+
+
+def test_the_teardown_ends_a_stream_that_already_left_the_tracked_set(home, monkeypatch):
+    """A stream that dropped out of ``streams`` but is still running (a failed open waiting on the
+    streams it ends) is in the state's registry, so the session's teardown ends it too (quad2 QT-T5)."""
+    async def no_pass(server, state):
+        return None
+    monkeypatch.setattr(subs, "_reconcile", no_pass)
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_subscriptions"] = True
+        task, state = await start_holding_loop(server)
+        ending = asyncio.create_task(asyncio.Event().wait())  # stands in for a stream in _fall_back
+        state.stream_tasks.add(ending)
+        assert _streams_alive(state) == [ending] and ending not in state.streams
+        await stop_loop(task)
+        await asyncio.wait([ending], timeout=1)
+        assert ending.cancelled()
+
+    asyncio.run(scenario())
 
 
 def test_a_seen_write_under_way_holds_off_the_release(home, monkeypatch):

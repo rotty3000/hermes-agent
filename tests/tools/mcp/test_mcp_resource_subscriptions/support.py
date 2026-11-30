@@ -284,28 +284,41 @@ async def _open(server, state, desired):
     return task
 
 
-def _streams_alive() -> list[asyncio.Task]:
-    """Every listen stream task still running, whoever tracks it (or no one does)."""
-    return [t for t in asyncio.all_tasks() if not t.done() and t.get_coro().__name__ == "_listen"]
+def _streams_alive(state) -> list[asyncio.Task]:
+    """Every listen stream task *state* opened that is still running, whether or not ``streams``
+    still tracks it (read from the state's own registry, not found by coroutine name)."""
+    return [t for t in state.stream_tasks if not t.done()]
+
+
+async def start_holding_loop(server) -> tuple[asyncio.Task, "subs._SessionState"]:
+    """Start the real subscription loop for *server* and wait until it holds the lock: the loop's
+    task and its state. End it with ``stop_loop`` (or cancel it as the test needs)."""
+    task = asyncio.create_task(subs.run_subscription_loop(server))
+    state = await async_wait_until(lambda: _held_state(server), timeout=5)
+    assert state is not None
+    return task, state
+
+
+async def stop_loop(task: asyncio.Task) -> None:
+    """Cancel a subscription loop and wait for its teardown to finish."""
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 @asynccontextmanager
 async def holding_loop(server):
-    """The real subscription loop holding the lock, with its passes stubbed out, so the test drives
-    the listen streams itself and the loop's own teardown is what ends them."""
-    task = asyncio.create_task(subs.run_subscription_loop(server))
+    """The real subscription loop holding the lock, stopped (its own teardown) on exit. It runs its
+    passes as usual: a test that drives the listen streams itself stubs ``subs._reconcile`` first."""
+    task, state = await start_holding_loop(server)
     try:
-        state = await async_wait_until(lambda: _held_state(server), timeout=5)
-        assert state is not None
         yield state
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await stop_loop(task)
 
 
-async def _cancel_streams(fake):
+async def _cancel_streams(state, fake):
     fake.unstick.set()
-    tasks = _streams_alive()
+    tasks = _streams_alive(state)
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

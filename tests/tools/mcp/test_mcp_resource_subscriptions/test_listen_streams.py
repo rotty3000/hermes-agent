@@ -154,7 +154,7 @@ def test_a_rejected_uri_is_tried_again_after_the_backoff_cap_and_logged_once(hom
             assert fake.opened == [frozenset({A, B}), frozenset({A})]
             age_rejection(state)
             await _open(server, state, {A, B})  # retried: rejected again, A's stream stays in charge
-            await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+            await async_wait_until(lambda: len(_streams_alive(state)) == 1, timeout=5)
             await _open(server, state, {A, B})  # inside the new wait: nothing re-opened
             assert fake.opened[2:] == [frozenset({A, B})] and state.subscribed == {A}
             age_rejection(state)
@@ -162,7 +162,7 @@ def test_a_rejected_uri_is_tried_again_after_the_backoff_cap_and_logged_once(hom
             await async_wait_until(lambda: state.subscribed == {A, B}, timeout=5)
             assert state.refused == set() and fake.open_now == {frozenset({A, B})}
         finally:
-            for task in _streams_alive():
+            for task in _streams_alive(state):
                 task.cancel()
             state.lock.release()
 
@@ -194,7 +194,7 @@ def test_a_2026_subscribe_catches_up_only_once_the_stream_acknowledges_the_uri(h
             await async_wait_until(lambda: server.session.reads == [URI], timeout=5)
             await _settled(state)
         finally:
-            for task in _streams_alive():
+            for task in _streams_alive(state):
                 task.cancel()
             state.lock.release()
 
@@ -245,20 +245,20 @@ def test_overlapping_replacements_leave_one_stream_whichever_fails(home, fake_li
             await subs._reconcile_listen(server, state, frozenset({A, B, C}))
             await async_wait_until(lambda: len(fake.opened) == 3, timeout=5)
             b_answer.set_result(MCPError(-32603, "boom"))
-            await async_wait_until(lambda: len(_streams_alive()) == 2, timeout=5)  # A and C
+            await async_wait_until(lambda: len(_streams_alive(state)) == 2, timeout=5)  # A and C
             if c_outcome == "ack":
                 c_answer.set_result("ok")
                 await async_wait_until(lambda: state.subscribed == {A, B, C}, timeout=5)
-                await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+                await async_wait_until(lambda: len(_streams_alive(state)) == 1, timeout=5)
                 assert fake.open_now == {frozenset({A, B, C})}
             else:
                 c_answer.set_result(MCPError(-32603, "boom"))
-                await async_wait_until(lambda: len(_streams_alive()) == 1, timeout=5)
+                await async_wait_until(lambda: len(_streams_alive(state)) == 1, timeout=5)
                 assert fake.open_now == {frozenset({A})}
                 assert state.listening_for == frozenset({A}) and state.subscribed == {A}
-            alive, = _streams_alive()
+            alive, = _streams_alive(state)
             assert state.listen_task is alive
-        assert _streams_alive() == [] and fake.open_now == set()
+        assert _streams_alive(state) == [] and fake.open_now == set()
 
     asyncio.run(scenario())
 
@@ -290,7 +290,7 @@ def test_a_replacement_acked_after_the_old_stream_was_lost_catches_up_every_uri(
             await _settled(state)
             assert sorted(server.session.reads[reads:]) == [A, B]
         finally:
-            for task in _streams_alive():
+            for task in _streams_alive(state):
                 task.cancel()
             state.lock.release()
 
@@ -313,9 +313,9 @@ def test_a_replaced_stream_slow_to_end_does_not_hold_up_its_replacement(home, fa
             await async_wait_until(lambda: state.subscribed == {A, B}, timeout=5)
             await async_wait_until(lambda: any("left to end on their own" in r.getMessage()
                                                for r in caplog.records), timeout=5)
-            assert state.listen_task in _streams_alive() and state.streams[state.listen_task] == {A, B}
+            assert state.listen_task in _streams_alive(state) and state.streams[state.listen_task] == {A, B}
         finally:
-            await _cancel_streams(fake)
+            await _cancel_streams(state, fake)
             state.lock.release()
 
     with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
@@ -344,7 +344,7 @@ def test_a_failed_open_does_not_wait_on_a_stream_slow_to_end(home, fake_listen, 
             assert failed.done(), "the failed open waited on the stuck one"
             assert state.listen_task is first and state.subscribed == {A}
         finally:
-            await _cancel_streams(fake)
+            await _cancel_streams(state, fake)
             state.lock.release()
 
     asyncio.run(scenario())
@@ -368,7 +368,7 @@ def test_ending_every_stream_when_every_uri_is_rejected_is_bounded(home, fake_li
             assert reconcile.done(), "ending the stuck stream was not bounded"
             assert state.listen_task is None and state.subscribed == set() and state.refused == {B}
         finally:
-            await _cancel_streams(fake)
+            await _cancel_streams(state, fake)
             state.lock.release()
 
     asyncio.run(scenario())
@@ -419,7 +419,7 @@ def test_no_more_than_two_streams_open_at_once(home, fake_listen):
             assert len(fake.opened) == 2 and len(state.streams) == 2
             assert state.listening_for == frozenset({A, B})  # so the next pass tries the newest set again
         finally:
-            await _cancel_streams(fake)
+            await _cancel_streams(state, fake)
             state.lock.release()
 
     asyncio.run(scenario())
@@ -448,7 +448,7 @@ def test_a_due_rejected_uri_keeps_its_timestamp_through_a_backoff(home, fake_lis
             await _open(server, state, {A, B})
             assert fake.opened[-1] == frozenset({A, B}) and len(fake.opened) == 2
         finally:
-            await _cancel_streams(fake)
+            await _cancel_streams(state, fake)
             state.lock.release()
 
     asyncio.run(scenario())

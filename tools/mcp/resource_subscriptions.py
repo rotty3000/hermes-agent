@@ -19,21 +19,42 @@ That reuses the webhook path's durable admission, dedupe, rate limit and deliver
 
 Server-side subscriptions belong to one MCP session, and every Hermes process (gateway, CLI, TUI) opens
 its own. So that one update starts one run, a per-home, per-server lock elects one process to hold the
-subscriptions; the others retry the lock and take over when that process exits. Each new session
-(connect or reconnect) resubscribes every stored route.
+subscriptions; the others retry the lock (every _LEADER_RETRY_S) and take over when that process exits.
+Each new session (connect or reconnect) resubscribes every stored route, and so does a 2026-07-28 stream
+re-opened after a drop.
 
-The server only notifies on change, so whenever a URI is (re)subscribed (a 2025-era subscribe, a
-2026-07-28 stream acknowledged after a drop, a new session, a takeover) the holder re-reads it once and
-forwards it if its content differs from what was last forwarded. The digest of that content is kept
-per server beside the lock (``<server>.seen.json``, written only by the holder), so a takeover by
-another process compares against it too. A URI's first subscribe only records it.
+Catch-up: the server only notifies on change, so whenever a URI is (re)subscribed (a 2025-era subscribe,
+a 2026-07-28 stream acknowledged after a drop, a new session, a takeover) the holder re-reads it once
+and forwards it if its content differs from what was last forwarded. The digest of that content is kept
+per server beside the lock (``<server>.seen.json``, written only by the holder, under the lock's write
+mutex so no write lands after a release), so a takeover by another process compares against it too. A
+URI's first subscribe only records it. The digest is recorded once the forward is handed to the POST
+pool, so a session ending mid-POST does not make the next holder send it again. A re-read that fails
+stays pending and is tried on the next pass, _CATCH_UP_ATTEMPTS times in all, then given up with a
+warning.
+
+2026-07-28 streams: a new stream replaces the older ones only once acknowledged; a set that keeps
+failing to open backs off (doubling, up to _LISTEN_BACKOFF_MAX_S, 5 min), and at most
+_MAX_PENDING_STREAMS are opening at once. A URI the server rejects by name (InvalidParams) is left
+out of the next opens and offered again once _LISTEN_BACKOFF_MAX_S (5 min) has passed, never sooner.
+Every stream task the session opened is in its state's registry (``stream_tasks``), so none outlives
+the session unended. If the SDK's listen names failed to import, a pass opens nothing, warns, and backs
+off like a failed open.
+
+Teardown: when the session ends, ending its streams and forwards, the lock thread and a seen.json
+write still under way share one _TEARDOWN_BUDGET_S (3.5 s, below the session teardown's 5 s wait for
+its tasks, ``connection._stop_session_tasks``); anything still running at the deadline is left to end on its own, logged once. The
+lock is released in an inner ``finally``, so a repeated cancel during the teardown cannot keep it.
 
 Known gaps: an update is dropped when the gateway stays unreachable past the retries, when the route's
 secret is one the shared Standard Webhooks signer refuses (blank or undecodable; not retried), or when the
 session ends while the update is still being debounced; the catch-up then resends it if the content still
-differs, as one run with the current content. The catch-up compares only the subscribed URI's own text
-(and the count of binary parts), so it misses changes to the resources under a ``subtree`` subscription,
-to binary content, and changes that were undone before the URI was subscribed again.
+differs, as one run with the current content. A catch-up whose re-read fails _CATCH_UP_ATTEMPTS times is
+dropped (logged). The catch-up compares only the subscribed URI's own text (and the count of binary
+parts), so it misses changes to the resources under a ``subtree`` subscription, to binary content, and
+changes that were undone before the URI was subscribed again. When the session ends while a forward is
+under way, its POST's first attempt runs to its end but no retry follows and the recorded digest
+stands, so if that attempt fails the update is neither delivered nor resent.
 """
 
 import asyncio
@@ -401,6 +422,10 @@ class _SessionState:
         # server acknowledged it, None while it is still opening. The state owns them all, so none is
         # left running with no one to end it (quad F1).
         self.streams: dict[asyncio.Task, Optional[frozenset[str]]] = {}
+        # Every listen stream task this state opened that has not finished, including one that already
+        # left ``streams`` and is still ending (a failed open waiting on the streams it ends). The
+        # session's teardown ends them all (quad2 QT-T5).
+        self.stream_tasks: set[asyncio.Task] = set()
         self.refused: set[str] = set()
         # URIs a listen request was rejected for by name (InvalidParams), each with when (monotonic):
         # left out of the next opens until _LISTEN_BACKOFF_MAX_S has passed, then offered again, as
@@ -514,7 +539,8 @@ async def _reconcile_listen(server, state: _SessionState, desired: frozenset[str
     state.listening_for = desired
     task = asyncio.create_task(_listen(server, state, desired, opening))
     state.streams[task] = None
-    task.add_done_callback(lambda t: state.streams.pop(t, None))
+    state.stream_tasks.add(task)
+    task.add_done_callback(lambda t: (state.streams.pop(t, None), state.stream_tasks.discard(t)))
     state.listen_task = task
 
 
@@ -735,7 +761,8 @@ async def _wind_down(server, state: _SessionState) -> None:
 
     def left() -> float:
         return max(0.0, deadline - loop.time())
-    lingering = await _end_streams([*state.flushing.values(), *state.streams], left())
+    streams = [*state.streams, *(t for t in state.stream_tasks if t not in state.streams)]
+    lingering = await _end_streams([*state.flushing.values(), *streams], left())
     lingering += not await state.lock.settle(left())
     writing = state.seen_writing
     if writing is not None and not writing.done():

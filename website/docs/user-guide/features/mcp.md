@@ -1064,7 +1064,9 @@ and a set of URIs that keeps failing is retried after a wait that doubles each t
 reported as refused. That revision lets a
 server report updates for sub-resources of a subscribed URI. When you subscribe on such a connection,
 the approval says the subscription covers the resources under the URI too, and their updates are
-delivered; updates that arrive together are combined into one run that lists the changed URIs. A
+delivered; updates that arrive together are combined into one run that lists the changed URIs (up
+to 20, then how many more; while an update waits, at most 100 changed URIs are kept per
+subscription and any further ones are only counted). A
 subscription approved on a 2025-era connection covers its exact URI only, and stays that way when a
 later connection is 2026-era (subscriptions stored before Hermes recorded the scope count as exact
 too): subscribe again on the 2026-era connection to widen it. If the server refuses a

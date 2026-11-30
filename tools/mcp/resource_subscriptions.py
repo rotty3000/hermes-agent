@@ -40,6 +40,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import hashlib
+import heapq
 import http.client
 import json
 import logging
@@ -68,8 +69,12 @@ logger = logging.getLogger("tools.mcp.client")
 _MAX_URI_CHARS = 2048
 # How much of a URI the server names in a notification reaches the prompt.
 _MAX_NOTIFIED_URI_CHARS = 512
-# How many changed sub-resource URIs one update lists.
-_MAX_CHANGED_URIS = 20
+# How many distinct changed sub-resource URIs one subscription keeps while an update is pending; any
+# beyond are only counted (a 2026-07-28 server can report a storm of them). The subscribed URI itself
+# is always kept.
+_MAX_CHANGED_URIS = 100
+# How many of them one update lists; the payload says how many more changed.
+_MAX_LISTED_URIS = 20
 # Re-read content forwarded with each update. Runs have no MCP tools, so this is all they see.
 _MAX_CONTENT_CHARS = 16000
 _DEFAULT_DEBOUNCE_S = 2.0
@@ -313,6 +318,8 @@ class _SessionState:
         # sub-resources), and the one task forwarding them. Keyed by subscribed URI, so a storm of
         # sub-resource updates coalesces into one forward per subscription.
         self.changed: dict[str, set[str]] = {}
+        # Subscribed URI -> how many more changed URIs arrived once ``changed`` held _MAX_CHANGED_URIS.
+        self.dropped: dict[str, int] = {}
         self.flushing: dict[str, asyncio.Task] = {}
         self.flush_slots = asyncio.Semaphore(2)
         # Subscribed URI -> digest of the last data forwarded, so a re-read that finds what the last
@@ -576,7 +583,11 @@ def _catch_up(server, state: _SessionState, uris) -> None:
 
 
 def _queue(server, state: _SessionState, owner: str, uri: str) -> None:
-    state.changed.setdefault(owner, set()).add(uri)
+    changed = state.changed.setdefault(owner, set())
+    if uri == owner or uri in changed or len(changed) < _MAX_CHANGED_URIS + (owner in changed):
+        changed.add(uri)
+    else:
+        state.dropped[owner] = state.dropped.get(owner, 0) + 1
     task = state.flushing.get(owner)
     if task is None or task.done():
         task = asyncio.create_task(_forward_updates(server, state, owner))
@@ -591,18 +602,21 @@ async def _forward_updates(server, state: _SessionState, owner: str) -> None:
     while state.changed.get(owner):
         await asyncio.sleep(_debounce_seconds(server._config))
         changed = state.changed.pop(owner, set())
+        dropped = state.dropped.pop(owner, 0)
         if not changed:
             break
         try:
             async with state.flush_slots:
-                await _forward_one(server, state, owner, changed)
+                await _forward_one(server, state, owner, changed, dropped)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning("MCP server '%s': forwarding the update to %s failed", server.name, owner, exc_info=True)
 
 
-async def _forward_one(server, state: _SessionState, owner: str, changed: set[str]) -> None:
+async def _forward_one(server, state: _SessionState, owner: str, changed: set[str], dropped: int = 0) -> None:
+    """Forward one update for *owner*: *changed* holds the URIs it covers, *dropped* counts the
+    further changed URIs that were not kept (``_MAX_CHANGED_URIS``)."""
     catching_up = owner in state.catch_up and changed == {owner}
     state.catch_up.discard(owner)
     entry = (await asyncio.to_thread(_enabled_routes, server.name)).get(owner)
@@ -610,7 +624,7 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
         return  # unsubscribed or turned off while debouncing
     route_name, route = entry
     if route["mcp_resource"].get("scope") != "subtree":
-        changed = changed & {owner}  # rescoped to its exact URI meanwhile: sub-resource updates are dropped
+        changed, dropped = changed & {owner}, 0  # rescoped to its exact URI meanwhile: sub-resource updates go
         if not changed:
             return
     # One changed URI: read it. Several sub-resources at once: read the subscribed one and list them.
@@ -626,11 +640,12 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
         logger.info("MCP server '%s': %s changed while it was not subscribed; forwarding it", server.name, owner)
     # Every URI below was named by the server: cleaned (_clean_text) before it reaches the payload, and
     # listed once per cleaned text (two that differ only by a removed character read the same).
-    cleaned = sorted({_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in changed})
-    listed = cleaned[:_MAX_CHANGED_URIS]
+    cleaned = {_clean_text(u, _MAX_NOTIFIED_URI_CHARS) for u in changed}
+    listed = heapq.nsmallest(_MAX_LISTED_URIS, cleaned)
     header = [f"Resource: {_clean_text(read_uri, _MAX_NOTIFIED_URI_CHARS)}"]
     if len(changed) > 1:
-        more = f" (and {len(cleaned) - len(listed)} more)" if len(cleaned) > len(listed) else ""
+        unlisted = len(cleaned) - len(listed) + dropped
+        more = f" (and {unlisted:,} more)" if unlisted else ""
         header.append("Changed: " + ", ".join(listed) + more)
     data = _fenced("\n".join(header) + "\n\n" + content)
     digest = hashlib.sha256(data.encode()).hexdigest()
@@ -753,7 +768,7 @@ async def _post_update(route_name: str, route: dict, payload: dict) -> bool:
     """POST one update to the gateway's webhook listener. One delivery id across retries, so a retry
     after a lost response is answered as a duplicate rather than run twice. A refused connection is
     not retried, and further updates skip the listener for a while (the gateway is not running)."""
-    url = _webhook._route_url(route_name, route)
+    url = await asyncio.to_thread(_webhook._route_url, route_name, route)  # reads config.yaml
     if _gateway_down_until.get(url, 0.0) > time.monotonic():
         logger.warning("MCP resource update for route %s dropped: the gateway's webhook listener at %s "
                        "refused a connection moments ago", route_name, url)

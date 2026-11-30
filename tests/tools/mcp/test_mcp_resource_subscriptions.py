@@ -283,7 +283,7 @@ def test_a_storm_of_sub_resource_updates_coalesces_into_one_forward(home, posted
     reads = asyncio.run(scenario())
     (_, payload), = posted
     assert reads == ["mock://docs"]  # one read of the subscribed resource, not one per sub-resource
-    assert len(payload["changed_uris"]) == subs._MAX_CHANGED_URIS
+    assert len(payload["changed_uris"]) == subs._MAX_LISTED_URIS
     assert "(and 80 more)" in payload["data"]
 
 
@@ -1372,3 +1372,53 @@ def test_a_declined_approval_leaves_no_model_supplied_scope(home, monkeypatch):
     args = {"uri": URI, "_consented_scope": "subtree"}
     assert subs._subscribe_gate("mock", tool_server(MagicMock(protocol_version=MODERN)), args)
     assert "_consented_scope" not in args
+
+
+# ---- bounded work per update (quad P1, P2) ----
+
+def test_a_flood_of_sub_resource_updates_keeps_a_bounded_set_and_counts_the_rest(home, posted):
+    """P1: 10k distinct sub-resource URIs in one debounce window hold at most _MAX_CHANGED_URIS (and
+    the subscribed URI itself); the rest are counted, and the payload says how many more changed."""
+    store_route("mock", "mock://docs", scope="subtree")
+    total = 10_000
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_debounce_seconds"] = 0.2
+        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",), subtree=("mock://docs",))
+        try:
+            for i in range(total):
+                subs.handle_resource_updated(server, f"mock://docs/{i:05d}")
+            subs.handle_resource_updated(server, "mock://docs")  # past the cap, still kept
+            held = set(state.changed["mock://docs"])
+            await async_wait_until(lambda: posted and not state.flushing, timeout=5)
+            return held
+        finally:
+            state.lock.release()
+
+    held = asyncio.run(scenario())
+    assert len(held) == subs._MAX_CHANGED_URIS + 1 and "mock://docs" in held
+    (_, payload), = posted
+    listed = payload["changed_uris"]
+    assert listed == sorted(held)[:subs._MAX_LISTED_URIS]
+    assert f"(and {total + 1 - len(listed):,} more)" in payload["data"]
+
+
+def test_the_route_url_is_resolved_off_the_event_loop(monkeypatch):
+    """P2: ``_route_url`` reads config.yaml; it must not block the MCP loop that runs every server."""
+    import hermes_cli.webhook
+    loop_thread, url_thread = [], []
+
+    def route_url(name, route):
+        url_thread.append(threading.get_ident())
+        return "http://127.0.0.1:9/webhooks/r"
+    monkeypatch.setattr(hermes_cli.webhook, "_route_url", route_url)
+    monkeypatch.setattr(subs, "_post_once", lambda *a: ("fail", "stub"))
+    monkeypatch.setattr(subs, "_gateway_down_until", {})
+
+    async def scenario():
+        loop_thread.append(threading.get_ident())
+        return await subs._post_update("r", {"secret": new_secret()}, {"subscribed_uri": URI, "data": "x"})
+
+    assert asyncio.run(scenario()) is False
+    assert url_thread and url_thread != loop_thread

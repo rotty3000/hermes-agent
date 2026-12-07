@@ -12,6 +12,7 @@ from tests.tools.mcp.test_mcp_resource_subscriptions.support import (
     URI,
     A,
     B,
+    FakeListen,
     _cancel_streams,
     _open,
     _seen,
@@ -451,3 +452,51 @@ def test_a_due_rejected_uri_keeps_its_timestamp_through_a_backoff(home, fake_lis
             state.lock.release()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", ["listen", "ResourceUpdated", "SubscriptionLost", "MCPError"])
+def test_a_missing_sdk_name_ends_the_listen_pass_with_a_warning(home, monkeypatch, caplog, missing):
+    """An SDK name that could not be imported reads as absent: the stream ends, logged as a warning,
+    and backs off like a failed open instead of dying on an AttributeError (quad2 F9 edge)."""
+    import mcp.client.subscriptions
+    fake = FakeListen()
+    monkeypatch.setattr(mcp.client.subscriptions, "listen", fake)
+    real_sdk = subs._subscription_sdk
+    monkeypatch.setattr(subs, "_subscription_sdk", lambda name: None if name == missing else real_sdk(name))
+    if missing == "MCPError":
+        monkeypatch.setattr(subs, "mcp_error_type", lambda: None)
+
+    async def scenario():
+        server = fake_server()
+        state = holding_state(server, modern=True, subscribed_uris=())
+        try:
+            await subs._reconcile_listen(server, state, frozenset({A}))
+            task = state.listen_task
+            assert task is not None
+            await asyncio.wait([task], timeout=5)
+            assert task.done() and not task.cancelled() and task.exception() is None
+            assert fake.opened == [] and state.listen_failed_for == frozenset({A})
+        finally:
+            state.lock.release()
+
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
+        asyncio.run(scenario())
+    assert any(missing in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
+
+
+@pytest.mark.parametrize("failure", [ImportError("partially initialized module"), SyntaxError("bad")],
+                         ids=["transient-import-error", "syntax-error"])
+def test_a_broken_subscriptions_module_reads_as_absent(monkeypatch, failure):
+    """quad2 F9 edge: a failing SDK import reads as absent (None), never raises, and the next read retries."""
+    import importlib
+    real = importlib.import_module
+    broken = {"on": True}
+
+    def flaky(name, *args, **kwargs):
+        if broken["on"] and name == "mcp.client.subscriptions":
+            raise failure
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(importlib, "import_module", flaky)
+    assert subs._subscription_sdk("listen") is None
+    broken["on"] = False
+    assert subs._subscription_sdk("listen") is not None

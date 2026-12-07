@@ -200,8 +200,12 @@ def _rpc_errors() -> tuple[type[Exception], ...]:
 
 def _subscription_sdk(name: str) -> Any:
     """``mcp.client.subscriptions.<name>`` (``listen``, ``ResourceUpdated``, ``SubscriptionLost``), read
-    at call time; None on an SDK build without it (before 2026-07-28)."""
-    found = _optional_types("mcp.client.subscriptions", name)
+    at call time; None on an SDK build without it (before 2026-07-28), or one that fails to import
+    (a broken or half-updated SDK file): never raises, and a later read retries (quad2 F9 edge)."""
+    try:
+        found = _optional_types("mcp.client.subscriptions", name)
+    except (SyntaxError, RuntimeError, OSError, ValueError, TypeError):
+        return None
     return found[0] if found else None
 
 
@@ -558,10 +562,19 @@ def _newest_acknowledged(state: _SessionState, tasks: list[asyncio.Task]) -> Opt
 async def _listen(server, state: _SessionState, desired: frozenset[str], uris: frozenset[str]) -> None:
     """One stream for *uris* (*desired* minus the URIs the server rejected), replacing every older
     stream once acknowledged, not before."""
-    ResourceUpdated, SubscriptionLost, listen = (
-        _subscription_sdk("ResourceUpdated"), _subscription_sdk("SubscriptionLost"), _subscription_sdk("listen"))
-    listen_errors = (TimeoutError, RuntimeError) + tuple(t for t in (mcp_error_type(),) if t is not None)
+    sdk: dict[str, Any] = {**{n: _subscription_sdk(n) for n in ("listen", "ResourceUpdated", "SubscriptionLost")},
+                           "MCPError": mcp_error_type()}
     me = cast(asyncio.Task, asyncio.current_task())  # always set: this runs as a task
+    if missing := sorted(n for n, value in sdk.items() if value is None):
+        # The SDK names failed to import (a broken or half-updated SDK): no stream this pass. It backs
+        # off like a failed open, and a later pass retries the import (quad2 F9 edge).
+        logger.warning("MCP server '%s': resource listen stream not opened: MCP SDK name(s) %s unavailable",
+                       server.name, ", ".join(missing))
+        _back_off(server, state, desired)
+        await _fall_back(server, state, me)
+        return
+    listen, ResourceUpdated, SubscriptionLost = sdk["listen"], sdk["ResourceUpdated"], sdk["SubscriptionLost"]
+    MCPError = cast(type[Exception], sdk["MCPError"])  # not None: checked above
     acknowledged = False
     try:
         async with listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
@@ -587,7 +600,7 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
         logger.info("MCP server '%s': the server closed the resource listen stream", server.name)
     except SubscriptionLost as exc:
         logger.warning("MCP server '%s': resource listen stream lost (%s); re-opening", server.name, exc)
-    except listen_errors as exc:  # listen()'s documented failures
+    except (MCPError, TimeoutError, RuntimeError) as exc:  # listen()'s documented failures
         if not acknowledged and (named := _rejected_uris(exc, uris)):
             now = time.monotonic()
             state.rejected.update(dict.fromkeys(named, now))

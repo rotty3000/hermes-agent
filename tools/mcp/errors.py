@@ -689,12 +689,20 @@ def _is_session_expired_error(exc: BaseException) -> bool:
     return found
 
 
+def mcp_error_type() -> Optional[type[Exception]]:
+    """The SDK's ``MCPError`` (a JSON-RPC error response), imported on first read; None when the
+    SDK lacks it."""
+    found = _optional_types("mcp.shared.exceptions", "MCPError")
+    return found[0] if found else None
+
+
 def mcp_error_dict(exc: BaseException) -> Optional[dict]:
     """A JSON-RPC error raised by the SDK as ``{code, message[, data]}``; None for any other exception."""
-    from mcp.shared.exceptions import MCPError  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
-    if not isinstance(exc, MCPError):
+    error_type = mcp_error_type()
+    if error_type is None or not isinstance(exc, error_type):
         return None
-    return {"code": exc.code, "message": exc.message, **({"data": exc.data} if exc.data is not None else {})}
+    error: Any = exc  # an MCPError: its code, message and data
+    return {"code": error.code, "message": error.message, **({"data": error.data} if error.data is not None else {})}
 
 
 LivenessKind = _Literal["static", "server_json", "interactive_session"]

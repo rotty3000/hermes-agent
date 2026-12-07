@@ -737,7 +737,7 @@ def fake_listen(monkeypatch):
     def install(*outcomes):
         import mcp.client.subscriptions
         fake = FakeListen(*outcomes)
-        monkeypatch.setattr(mcp.client.subscriptions, "listen", fake)
+        monkeypatch.setattr(mcp.client.subscriptions, "listen", fake)  # read at call time (quad D2)
         return fake
     return install
 
@@ -1423,3 +1423,29 @@ def test_the_route_url_is_resolved_off_the_event_loop(monkeypatch):
 
     assert asyncio.run(scenario()) is False
     assert url_thread and url_thread != loop_thread
+
+
+def test_the_error_and_subscription_names_come_from_the_sdk():
+    """quad D2: ``MCPError`` and ``mcp.client.subscriptions`` are optional SDK names, read at call time."""
+    import mcp.client.subscriptions
+
+    from tools.mcp import errors
+    assert errors.mcp_error_type() is MCPError
+    assert errors.mcp_error_dict(MCPError(-32602, "bad")) == {"code": -32602, "message": "bad"}
+    assert subs._subscription_sdk("listen") is mcp.client.subscriptions.listen
+    assert subs._subscription_sdk("SubscriptionLost") is mcp.client.subscriptions.SubscriptionLost
+
+
+def test_an_sdk_without_subscriptions_reads_as_absent(monkeypatch):
+    """An SDK build without ``mcp.client.subscriptions`` (before 2026-07-28) loses only that family."""
+    import importlib
+    real = importlib.import_module
+
+    def without_subscriptions(name, *args, **kwargs):
+        if name == "mcp.client.subscriptions":
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(importlib, "import_module", without_subscriptions)
+    assert subs._subscription_sdk("listen") is None
+    from tools.mcp import errors
+    assert errors.mcp_error_type() is MCPError

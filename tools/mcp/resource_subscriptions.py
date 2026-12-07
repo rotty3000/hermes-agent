@@ -58,7 +58,7 @@ import hermes_constants
 from hermes_cli import webhook as _webhook
 from pm import filesystem as _pm_fs
 from tools.mcp import subscription_routes as _routes
-from tools.mcp.errors import mcp_error_dict
+from tools.mcp.errors import _optional_types, mcp_error_dict, mcp_error_type
 from tools.mcp.models import _parse_boolish
 from tools.registry import tool_error
 from utils import atomic_json_write, read_json_or_empty
@@ -172,8 +172,15 @@ def _rpc_errors() -> tuple[type[Exception], ...]:
     it), ``ValueError`` (pydantic's ``ValidationError`` for a malformed result), ``RuntimeError`` (the
     session is not entered; ``read_resource`` answered with an ``InputRequiredResult``), and
     ``TimeoutError`` from ``_RPC_TIMEOUT_S``."""
-    from mcp.shared.exceptions import MCPError  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
-    return (MCPError, TimeoutError, RuntimeError, ValueError)
+    error_type = mcp_error_type()
+    return (TimeoutError, RuntimeError, ValueError) + ((error_type,) if error_type is not None else ())
+
+
+def _subscription_sdk(name: str) -> Any:
+    """``mcp.client.subscriptions.<name>`` (``listen``, ``ResourceUpdated``, ``SubscriptionLost``), read
+    at call time; None on an SDK build without it (before 2026-07-28)."""
+    found = _optional_types("mcp.client.subscriptions", name)
+    return found[0] if found else None
 
 
 def _debounce_seconds(config: dict) -> float:
@@ -416,8 +423,9 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
                   previous: Optional[asyncio.Task], previous_for: Optional[frozenset[str]]) -> None:
     """One stream for *uris* (*desired* minus the URIs the server rejected), replacing *previous*
     (open for *previous_for*) once acknowledged, not before."""
-    from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost, listen  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
-    from mcp.shared.exceptions import MCPError  # health: allow PLC0415 -- the mcp SDK is the optional [mcp] extra
+    ResourceUpdated, SubscriptionLost, listen = (
+        _subscription_sdk("ResourceUpdated"), _subscription_sdk("SubscriptionLost"), _subscription_sdk("listen"))
+    listen_errors = (TimeoutError, RuntimeError) + tuple(t for t in (mcp_error_type(),) if t is not None)
     acknowledged = False
     try:
         async with listen(server.session, resource_subscriptions=sorted(uris)) as subscription:
@@ -445,7 +453,7 @@ async def _listen(server, state: _SessionState, desired: frozenset[str], uris: f
         raise
     except SubscriptionLost as exc:
         logger.warning("MCP server '%s': resource listen stream lost (%s); re-opening", server.name, exc)
-    except (MCPError, TimeoutError, RuntimeError) as exc:  # listen()'s documented failures
+    except listen_errors as exc:  # listen()'s documented failures
         if not acknowledged and (named := _rejected_uris(exc, uris)):
             state.rejected |= named
             logger.warning("MCP server '%s': subscriptions/listen did not honor %s (%s)", server.name,

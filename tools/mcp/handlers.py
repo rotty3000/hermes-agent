@@ -750,10 +750,18 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
     return _handler
 
 
-def _make_utility_handler(op: str, log_label: str, rpc, render, required: Optional[str] = None):
-    """``(server_name, tool_timeout) -> sync handler`` for one utility tool: ``rpc(session, args,
-    server_name)`` awaited under ``_rpc_lock``, ``render(result, server_name)`` -> JSON-able
-    payload, ``required`` validated before any transport work."""
+def _make_utility_handler(op: str, log_label: str, rpc, render=None, required: Optional[str] = None, *,
+                          validate: Optional[Callable[[dict], Optional[str]]] = None,
+                          gate: Optional[Callable[[str, Any, dict], Optional[str]]] = None,
+                          rpc_lock: bool = True):
+    """``(server_name, tool_timeout) -> sync handler`` for one utility tool. Before any transport work:
+    ``required`` (a parameter that must be present), then *validate* (``args -> error message or
+    None``), then *gate* (``(server_name, server, args) -> tool error or None``: setup checks, the
+    user's approval). Then ``rpc(session, args, server_name)`` is awaited under ``_rpc_lock``, or with
+    *rpc_lock* False ``rpc(server, args, server_name)`` without it (it takes the lock itself around
+    the requests it sends). ``render(result, server_name)`` -> JSON-able payload; None dumps the
+    result as is. *gate*, *rpc* and any retry get the same *args* dict, so a gate can hand the call
+    what it established (``resource_subscriptions._subscribe_gate``)."""
     def _factory(server_name: str, tool_timeout: float):
         def _handler(args: dict, **kwargs) -> str:
             from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
@@ -762,16 +770,24 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 return tool_error(f"MCP server '{server_name}' is not connected")
             if required and not args.get(required):
                 return tool_error(f"Missing required parameter '{required}'")
+            if validate is not None and (invalid := validate(args)):
+                return tool_error(invalid)
+            if gate is not None and (refused := gate(server_name, server, args)):
+                return refused
 
             statuses: dict = {}
 
             async def _call():
                 statuses.clear()
                 _TOOL_CALL_STATUSES.set(statuses)
-                async with server._rpc_lock:
+                if rpc_lock:
+                    async with server._rpc_lock:
+                        _check_call_admission(server)
+                        result = await rpc(server.session, args, server_name)
+                else:
                     _check_call_admission(server)
-                    result = await rpc(server.session, args, server_name)
-                return json.dumps(render(result, server_name), ensure_ascii=False)
+                    result = await rpc(server, args, server_name)
+                return json.dumps(result if render is None else render(result, server_name), ensure_ascii=False)
             auth = partial(_handle_auth_error_and_retry, swallowed_401=partial(_claim_tool_call_401, statuses))
             session_expired = partial(_handle_session_expired_and_retry, swallowed_404=partial(_claim_tool_call_404, statuses))
             return _dispatch(
@@ -883,6 +899,27 @@ _make_get_prompt_handler = _make_utility_handler(
     "prompts/get", "get_prompt",
     lambda session, args, sn: session.get_prompt(args["name"], arguments=args.get("arguments", {})),
     _render_get_prompt, required="name")
+# The subscription tools are built here, not in their modules: events and resource_subscriptions
+# are imported by this module, so they can't call back into it while they load.
+_make_list_event_types_handler = _make_utility_handler(
+    "events/list", "list_event_types", _events._list_event_types,
+    validate=lambda args: _events._event_args_error(args, needs_name=False))
+_make_subscribe_event_handler = _make_utility_handler(
+    "events/subscribe", "subscribe_event", _events._subscribe_event,
+    validate=lambda args: _events._event_args_error(args, delivery=True),
+    gate=lambda server_name, server, args: _events._consent_error(server_name, args))
+_make_unsubscribe_event_handler = _make_utility_handler(
+    "events/unsubscribe", "unsubscribe_event", _events._unsubscribe_event, validate=_events._event_args_error)
+# rpc_lock=False: both take the request lock themselves, around the requests they send (a subscribe on
+# a 2026-07-28 session then waits for the listen stream without holding it).
+_make_subscribe_resource_handler = _make_utility_handler(
+    "resources/subscribe", "subscribe_resource",
+    lambda server, args, _name: _resource_subs._subscribe_resource(server, args),
+    validate=_resource_subs._args_error, gate=_resource_subs._subscribe_gate, rpc_lock=False)
+_make_unsubscribe_resource_handler = _make_utility_handler(
+    "resources/unsubscribe", "unsubscribe_resource",
+    lambda server, args, _name: _resource_subs._unsubscribe_resource(server, args),
+    validate=_resource_subs._args_error, rpc_lock=False)
 
 
 def _make_check_fn(server_name: str):
@@ -926,11 +963,11 @@ _UTILITY_ORIGIN_PREFIX = "generated utility "
 _UTILITY_HANDLER_FACTORIES = {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
-    "list_event_types": _events._make_list_event_types_handler, "subscribe_event": _events._make_subscribe_event_handler,
-    "unsubscribe_event": _events._make_unsubscribe_event_handler,
+    "list_event_types": _make_list_event_types_handler, "subscribe_event": _make_subscribe_event_handler,
+    "unsubscribe_event": _make_unsubscribe_event_handler,
     "list_resource_templates": _make_list_resource_templates_handler,
-    "subscribe_resource": _resource_subs._make_subscribe_resource_handler,
-    "unsubscribe_resource": _resource_subs._make_unsubscribe_resource_handler}
+    "subscribe_resource": _make_subscribe_resource_handler,
+    "unsubscribe_resource": _make_unsubscribe_resource_handler}
 
 
 def _normalize_server_trust(value: Any) -> str:

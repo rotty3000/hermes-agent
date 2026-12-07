@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 from tools.mcp import subscription_routes as _routes
 from tools.mcp.errors import mcp_error_dict
-from tools.mcp.models import _check_call_admission, _parse_boolish
+from tools.mcp.models import _parse_boolish
 
 logger = logging.getLogger("tools.mcp.client")
 
@@ -373,23 +373,3 @@ def _event_args_error(args: dict, *, needs_name: bool = True, delivery: bool = F
     if args.get("arguments") is not None and not isinstance(args["arguments"], dict):
         return "'arguments' must be an object"
     return _routes.subscribe_args_error(args) if delivery else None
-
-
-def _locked(rpc):
-    """Adapt an ``rpc(session, args, server_name)`` to ``call(server, args)``, under the request lock."""
-    async def call(server, args):
-        async with server._rpc_lock:
-            _check_call_admission(server)
-            return await rpc(server.session, args, server.name)
-    return call
-
-
-_make_list_event_types_handler = _routes.make_subscription_tool(
-    "events/list", "list_event_types", _locked(_list_event_types),
-    validate=lambda args: _event_args_error(args, needs_name=False))
-_make_subscribe_event_handler = _routes.make_subscription_tool(
-    "events/subscribe", "subscribe_event", _locked(_subscribe_event),
-    validate=lambda args: _event_args_error(args, delivery=True),
-    gate=lambda server_name, server, args: _consent_error(server_name, args))
-_make_unsubscribe_event_handler = _routes.make_subscription_tool(
-    "events/unsubscribe", "unsubscribe_event", _locked(_unsubscribe_event), validate=_event_args_error)

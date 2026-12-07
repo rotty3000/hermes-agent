@@ -948,9 +948,3 @@ async def _unsubscribe_resource(server, args: dict) -> dict:
             logger.warning("MCP server '%s': resources/unsubscribe %s failed: %s", server.name, uri, exc)
     _wakers.wake(server.name)
     return {"unsubscribed": {"uri": uri}}
-
-
-_make_subscribe_resource_handler = _routes.make_subscription_tool(
-    "resources/subscribe", "subscribe_resource", _subscribe_resource, validate=_args_error, gate=_subscribe_gate)
-_make_unsubscribe_resource_handler = _routes.make_subscription_tool(
-    "resources/unsubscribe", "unsubscribe_resource", _unsubscribe_resource, validate=_args_error)

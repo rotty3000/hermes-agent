@@ -14,6 +14,7 @@ import json
 import pytest
 
 from tools.mcp import events
+from tools.mcp import handlers
 from tools.mcp import resource_subscriptions as subs
 from tools.mcp import subscription_routes as routes
 
@@ -166,5 +167,5 @@ def test_a_tool_call_with_a_hidden_uri_character_is_refused_before_asking(tmp_pa
     monkeypatch.setattr("approval.prompt.request_elicitation_consent",
                         lambda *a, **k: pytest.fail("asked for approval"))
     for ch in ALWAYS_INVISIBLE.values():
-        result = json.loads(subs._make_subscribe_resource_handler("mock", 30)({"uri": f"mock://a{ch}b"}))
+        result = json.loads(handlers._make_subscribe_resource_handler("mock", 30)({"uri": f"mock://a{ch}b"}))
         assert "invisible" in result["error"]

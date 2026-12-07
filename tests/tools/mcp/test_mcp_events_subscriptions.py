@@ -1,10 +1,63 @@
 """MCP Events client: the subscribe arguments and approval it shares with resource subscriptions
-(``tools.mcp.subscription_routes``)."""
+(``tools.mcp.subscription_routes``), and its tools as registered."""
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from tools.mcp import events
+from tools.mcp import handlers
 from tools.mcp import subscription_routes
+
+PUBLIC_URL = "https://hermes.example.com"
+ARGS = {"feed_id": "11111111-1111-4111-8111-111111111111"}
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"platforms:\n  webhook:\n    enabled: true\n    extra:\n      public_url: {PUBLIC_URL}/\n")
+    return tmp_path
+
+
+@pytest.fixture
+def mcp_loop():
+    """The background MCP loop the tool handlers run their calls on."""
+    from tools.mcp import runtime
+    runtime._ensure_mcp_loop()
+    yield
+    runtime._stop_mcp_loop()
+
+
+def _routes(home):
+    path = home / "webhook_subscriptions.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _grant(seconds=86400):
+    expires = datetime.now(UTC) + timedelta(seconds=seconds)
+    return {"id": "sub_1", "refreshBefore": expires.isoformat().replace("+00:00", "Z"), "cursor": None,
+            "truncated": False}
+
+
+class FakeSession:
+    def __init__(self, *replies):
+        self.sent, self._replies = [], list(replies)
+
+    async def send_request(self, request, result_type):
+        self.sent.append(request.model_dump(by_alias=True, mode="json", exclude_none=True))
+        reply = self._replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+def _server(session):
+    return SimpleNamespace(name="ambush", session=session, _rpc_lock=asyncio.Lock(), _config={"events": True})
 
 
 class TestSubscribeArgs:
@@ -35,3 +88,49 @@ class TestSubscribeArgs:
         assert subscription_routes.subscribe_args_error({
             "name": "x", "deliver": "d" * 64, "deliver_chat_id": "c" * 256,
             "instructions": "First line.\n\tSecond line."}) is None
+
+
+class TestHandlers:
+    """The tools as registered: ``handlers._make_utility_handler`` with the validate and gate hooks (D1)."""
+
+    def _call(self, monkeypatch, factory, server, args) -> dict:
+        from tools.mcp import manager
+        monkeypatch.setattr(manager, "_get_connected_server_for_call", lambda name: server)
+        return json.loads(factory("ambush", 30)(args))
+
+    def test_list_runs_under_the_request_lock(self, home, monkeypatch, mcp_loop):
+        held = []
+
+        class Session(FakeSession):
+            async def send_request(self, request, result_type):
+                held.append(server._rpc_lock.locked())
+                return await super().send_request(request, result_type)
+        server = _server(Session({"events": [{"name": "feed.emission.created"}]}))
+        result = self._call(monkeypatch, handlers._make_list_event_types_handler, server, {})
+        assert result["events"] == [{"name": "feed.emission.created"}] and held == [True]
+
+    def test_a_missing_name_is_refused_before_asking(self, home, monkeypatch):
+        monkeypatch.setattr("approval.prompt.request_elicitation_consent",
+                            lambda *a, **k: pytest.fail("asked for approval"))
+        session = FakeSession()
+        result = self._call(monkeypatch, handlers._make_subscribe_event_handler, _server(session), {})
+        assert result["error"] == "Missing required parameter 'name'" and session.sent == []
+
+    def test_a_declined_subscription_sends_nothing(self, home, monkeypatch):
+        monkeypatch.setattr("approval.prompt.request_elicitation_consent", lambda *a, **k: "decline")
+        session = FakeSession()
+        result = self._call(monkeypatch, handlers._make_subscribe_event_handler, _server(session),
+                            {"name": "feed.emission.created"})
+        assert "did not approve" in result["error"] and session.sent == [] and _routes(home) == {}
+
+    def test_an_approved_subscription_is_made(self, home, monkeypatch, mcp_loop):
+        monkeypatch.setattr("approval.prompt.request_elicitation_consent", lambda *a, **k: "accept")
+        result = self._call(monkeypatch, handlers._make_subscribe_event_handler, _server(FakeSession(_grant())),
+                            {"name": "feed.emission.created", "arguments": ARGS})
+        assert result["subscribed"]["name"] == "feed.emission.created" and len(_routes(home)) == 1
+
+    def test_a_disconnected_server_is_reported(self, monkeypatch):
+        from tools.mcp import manager
+        monkeypatch.setattr(manager, "_get_connected_server_for_call", lambda name: None)
+        result = json.loads(handlers._make_unsubscribe_event_handler("ambush", 30)({"name": "x"}))
+        assert result["error"] == "MCP server 'ambush' is not connected"

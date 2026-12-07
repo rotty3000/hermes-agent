@@ -4,8 +4,8 @@ the ``events/*`` extension (``tools.mcp.events``) and resource subscriptions
 
 Both store each subscription as a route in ``webhook_subscriptions.json`` carrying a client block
 (``mcp_event`` / ``mcp_resource``), gate subscribing on the user's approval, wake their per-session
-loops when a subscription changes in this process, and expose their tools through the same handler
-shape.
+loops when a subscription changes in this process; their tools are built by
+``tools.mcp.handlers._make_utility_handler`` with its ``validate`` and ``gate`` hooks.
 """
 
 import asyncio
@@ -16,13 +16,10 @@ import logging
 import re
 import secrets
 import unicodedata
-from functools import partial
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Optional
 
 from approval import prompt as _approval_prompt
 from hermes_cli import webhook as _webhook
-from tools.mcp.errors import _TOOL_CALL_STATUSES
-from tools.mcp.models import _check_call_admission
 from tools.registry import tool_error
 from utils.text import strip_tool_metadata_text
 
@@ -199,42 +196,3 @@ class Wakers:
     def wake(self, server_name: str) -> None:
         for loop, event in list(self._by_server.get(server_name, ())):
             loop.call_soon_threadsafe(event.set)
-
-
-def make_subscription_tool(op: str, label: str, call: Callable[[Any, dict], Awaitable[Any]], *,
-                           validate: Callable[[dict], Optional[str]],
-                           gate: Optional[Callable[[str, Any, dict], Optional[str]]] = None):
-    """``(server_name, tool_timeout) -> handler`` for one subscription tool, like
-    ``tools.mcp.handlers._make_utility_handler``: *validate* (an error message or None) and *gate*
-    (setup checks and the approval; a tool error or None) run before any transport work, then
-    ``call(server, args)`` runs on the MCP loop and its result is returned as JSON. *call* takes the
-    session's request lock itself, around the requests it sends."""
-    def _factory(server_name: str, tool_timeout: float):
-        def _handler(args: dict, **kwargs) -> str:
-            # manager -> connection -> events -> here, and handlers -> events -> here.
-            from tools.mcp import handlers as _handlers  # health: allow PLC0415 -- avoid handlers<->events cycle
-            from tools.mcp import manager as _manager  # health: allow PLC0415 -- avoid manager<->events cycle
-            server = _manager._get_connected_server_for_call(server_name)
-            if not server or not server.session:
-                return tool_error(f"MCP server '{server_name}' is not connected")
-            if invalid := validate(args):
-                return tool_error(invalid)
-            if gate is not None and (refused := gate(server_name, server, args)):
-                return refused
-
-            statuses: dict = {}
-
-            async def _call():
-                statuses.clear()
-                _TOOL_CALL_STATUSES.set(statuses)
-                _check_call_admission(server)
-                return json.dumps(await call(server, args), ensure_ascii=False)
-            auth = partial(_handlers._handle_auth_error_and_retry,
-                           swallowed_401=partial(_handlers._claim_tool_call_401, statuses))
-            session_expired = partial(_handlers._handle_session_expired_and_retry,
-                                      swallowed_404=partial(_handlers._claim_tool_call_404, statuses))
-            return _handlers._dispatch(
-                server_name, server, op, _call, tool_timeout, (auth, session_expired),
-                lambda exc: logger.error("MCP %s/%s failed: %s", server_name, label, exc))
-        return _handler
-    return _factory

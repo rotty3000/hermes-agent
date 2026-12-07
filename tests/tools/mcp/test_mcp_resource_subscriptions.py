@@ -28,6 +28,7 @@ import pytest
 
 from mcp.shared.exceptions import MCPError
 from tests.waiting import async_wait_until
+from tools.mcp import handlers
 from tools.mcp import resource_subscriptions as subs
 from tools.mcp.subscription_routes import new_secret
 
@@ -1129,7 +1130,7 @@ def test_subscribe_is_refused_before_asking_when_the_webhook_listener_is_off(hom
     (home / "config.yaml").write_text("platforms:\n  webhook:\n    enabled: false\n")
     monkeypatch.setattr("approval.prompt.request_elicitation_consent",
                         lambda *a, **k: pytest.fail("asked for approval"))
-    result = call_tool(monkeypatch, subs._make_subscribe_resource_handler, tool_server(), {"uri": URI})
+    result = call_tool(monkeypatch, handlers._make_subscribe_resource_handler, tool_server(), {"uri": URI})
     assert "platforms.webhook" in result["error"] and routes(home) == {}
 
 
@@ -1137,7 +1138,7 @@ def test_a_declined_subscription_writes_no_route(home, monkeypatch):
     asked = []
     monkeypatch.setattr("approval.prompt.request_elicitation_consent",
                         lambda message, detail, **k: asked.append(message) or "decline")
-    result = call_tool(monkeypatch, subs._make_subscribe_resource_handler, tool_server(),
+    result = call_tool(monkeypatch, handlers._make_subscribe_resource_handler, tool_server(),
                        {"uri": URI, "deliver": "signal"})
     assert "did not approve" in result["error"] and routes(home) == {}
     assert URI in asked[0] and "'signal'" in asked[0] and "16,000" in asked[0]
@@ -1155,7 +1156,7 @@ _INVISIBLE = ("\u200b", "\ufeff", "\u00ad", "\u202e", "\u2066", "\U000E0041", "\
 def test_a_uri_with_invisible_characters_is_refused_before_asking(home, monkeypatch, factory, ch):
     monkeypatch.setattr("approval.prompt.request_elicitation_consent",
                         lambda *a, **k: pytest.fail("asked for approval"))
-    result = call_tool(monkeypatch, getattr(subs, factory), tool_server(), {"uri": f"mock://docs/a{ch}b"})
+    result = call_tool(monkeypatch, getattr(handlers, factory), tool_server(), {"uri": f"mock://docs/a{ch}b"})
     assert "invisible" in result["error"] and routes(home) == {}
 
 
@@ -1348,7 +1349,7 @@ def test_the_tool_records_the_scope_its_gate_approved_not_the_models(home, monke
     monkeypatch.setattr("approval.prompt.request_elicitation_consent", lambda *a, **k: "accept")
     monkeypatch.setattr(subs, "_await_listen_confirmation", _confirmed)
     args = {"uri": URI, "_consented_scope": "subtree" if scope == "exact" else "exact"}
-    result = call_tool(monkeypatch, subs._make_subscribe_resource_handler,
+    result = call_tool(monkeypatch, handlers._make_subscribe_resource_handler,
                        tool_server(MagicMock(protocol_version=protocol)), args)
     assert "subscribed" in result, result
     assert routes(home)[subs._route_name("mock", URI)]["mcp_resource"]["scope"] == scope

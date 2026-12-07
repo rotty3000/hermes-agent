@@ -691,7 +691,8 @@ async def _forward_updates(server, state: _SessionState, owner: str) -> None:
 
 async def _forward_one(server, state: _SessionState, owner: str, changed: set[str], dropped: int = 0) -> None:
     """Forward one update for *owner*: *changed* holds the URIs it covers, *dropped* counts the
-    further changed URIs that were not kept (``_MAX_CHANGED_URIS``)."""
+    further updates that were not kept (``_MAX_CHANGED_URIS``). Those are counted, not told apart (a URI
+    updated twice counts twice), so with any the payload says "up to" that many more URIs (quad N2)."""
     catching_up = owner in state.catch_up and changed == {owner}
     state.catch_up.discard(owner)
     entry = (await asyncio.to_thread(_enabled_routes, server.name)).get(owner)
@@ -720,7 +721,7 @@ async def _forward_one(server, state: _SessionState, owner: str, changed: set[st
     header = [f"Resource: {_clean_text(read_uri, _MAX_NOTIFIED_URI_CHARS)}"]
     if len(changed) > 1:
         unlisted = len(cleaned) - len(listed) + dropped
-        more = f" (and {unlisted:,} more)" if unlisted else ""
+        more = f" (and {'up to ' if dropped else ''}{unlisted:,} more)" if unlisted else ""
         header.append("Changed: " + ", ".join(listed) + more)
     data = _fenced("\n".join(header) + "\n\n" + content)
     digest = hashlib.sha256(data.encode()).hexdigest()

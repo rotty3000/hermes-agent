@@ -1650,7 +1650,31 @@ def test_a_flood_of_sub_resource_updates_keeps_a_bounded_set_and_counts_the_rest
     (_, payload), = posted
     listed = payload["changed_uris"]
     assert listed == sorted(held)[:subs._MAX_LISTED_URIS]
-    assert f"(and {total + 1 - len(listed):,} more)" in payload["data"]
+    assert f"(and up to {total + 1 - len(listed):,} more)" in payload["data"]
+
+
+def test_an_overflow_uri_updated_again_is_reported_as_an_upper_bound(home, posted):
+    """N2: past the cap, updates are only counted, so one URI updated 50 times counts 50: the payload
+    says "up to" that many more rather than claiming 50 more URIs changed."""
+    store_route("mock", "mock://docs", scope="subtree")
+
+    async def scenario():
+        server = fake_server()
+        server._config["resource_debounce_seconds"] = 0.2
+        state = holding_state(server, modern=True, subscribed_uris=("mock://docs",), subtree=("mock://docs",))
+        try:
+            for i in range(subs._MAX_CHANGED_URIS):
+                subs.handle_resource_updated(server, f"mock://docs/{i:05d}")
+            for _ in range(50):
+                subs.handle_resource_updated(server, "mock://docs/overflow")
+            await async_wait_until(lambda: posted and not state.flushing, timeout=5)
+        finally:
+            state.lock.release()
+
+    asyncio.run(scenario())
+    (_, payload), = posted
+    unlisted = subs._MAX_CHANGED_URIS - subs._MAX_LISTED_URIS + 50
+    assert f"(and up to {unlisted:,} more)" in payload["data"]
 
 
 def test_the_route_url_is_resolved_off_the_event_loop(monkeypatch):

@@ -184,7 +184,8 @@ with line-break, control or invisible characters, `instructions` over 2000 chara
 control or invisible characters other than line breaks and tabs, and a resource `uri` with
 line-break, control or invisible characters. Invisible: format, bidi and tag characters, variation
 selectors, the combining grapheme joiner, Hangul fillers, the braille blank, and combining marks with
-no visible character to carry them or more than two on one character. See
+no visible character to carry them or more than eight on one character; a variation selector
+directly after a symbol or emoji (`❤️`) is not invisible. See
 [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental).
 
 ### Disable resources

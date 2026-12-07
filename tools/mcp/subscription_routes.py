@@ -71,9 +71,23 @@ MAX_FIELD_CHARS = {"deliver": 64, "deliver_chat_id": 256}
 _INVISIBLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
                      (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0),
                      (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
-# How many combining marks one visible character may carry (two covers NFD-decomposed Latin and
-# Vietnamese accents); the rest of a longer run is treated as invisible.
-MAX_COMBINING_MARKS = 2
+# How many combining marks one visible character may carry: eight covers NFD-decomposed Latin and
+# Vietnamese accents, Hebrew points with cantillation, and Indic and Tibetan stacks (quad N1); the
+# rest of a longer run (Zalgo text) is treated as invisible.
+MAX_COMBINING_MARKS = 8
+# VS15 / VS16 pick a symbol's text or emoji presentation. Directly after one (``_presents``) they are
+# visible text, not hidden: anywhere else (leading, stacked, after a letter or digit) they stay
+# invisible (quad F8).
+_PRESENTATION_SELECTORS = frozenset("\ufe0e\ufe0f")
+# Emoji (Unicode emoji-data ``Emoji=Yes``) outside the symbol categories So / Sk, other than the
+# keycap bases ``#``, ``*`` and the digits: ‼ ⁉ ℹ ↔ ◻ ◼ ◽ ◾ ⤴ ⤵ 〰 〽.
+_EMOJI_OUTSIDE_SYMBOLS = frozenset("\u203c\u2049\u2139\u2194\u25fb\u25fc\u25fd\u25fe\u2934\u2935\u3030\u303d")
+
+
+def _presents(base: Optional[str]) -> bool:
+    """Whether a VS15/VS16 directly after *base* picks its presentation: *base* is a symbol (So, Sk)
+    or one of the other emoji (``_EMOJI_OUTSIDE_SYMBOLS``)."""
+    return base is not None and (unicodedata.category(base) in ("So", "Sk") or base in _EMOJI_OUTSIDE_SYMBOLS)
 
 
 def is_invisible(ch: str) -> bool:
@@ -86,11 +100,16 @@ def is_invisible(ch: str) -> bool:
 
 
 def _hidden(text: str) -> list[bool]:
-    """Per character of *text*: whether it is hidden. That is every ``is_invisible`` character, and a
-    combining mark (Mn, Me) with no visible character to carry it (at the start, or after a space,
-    control or invisible character) or past the first ``MAX_COMBINING_MARKS`` on one character."""
-    flags, carried, run = [], False, 0
+    """Per character of *text*: whether it is hidden. That is every ``is_invisible`` character (but a
+    VS15/VS16 directly after a symbol or emoji, ``_presents``), and a combining mark (Mn, Me) with no
+    visible character to carry it (at the start, or after a space, control or invisible character) or
+    past the first ``MAX_COMBINING_MARKS`` on one character."""
+    flags, carried, run, previous = [], False, 0, None
     for ch in text:
+        before, previous = previous, ch
+        if ch in _PRESENTATION_SELECTORS and _presents(before):
+            flags.append(False)
+            continue
         if is_invisible(ch):
             flags.append(True)
             continue

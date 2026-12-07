@@ -3,9 +3,11 @@ the arguments a subscribe call is refused for, the approval prompt that shows th
 server-named URIs that reach a run's prompt (quad review R1, R2).
 
 The rule: the listed invisible, filler and selector characters are refused (or escaped, or removed)
-always; any other combining mark (Mn/Me) only when nothing visible carries it (it leads the text or
-follows a space or control character) or when it is the third or later in a run, so text with its
-accents decomposed (NFD) still passes.
+always, except VS15/VS16 (U+FE0E/U+FE0F) directly after a symbol or emoji, which picks its text or
+emoji presentation (quad F8); any other combining mark (Mn/Me) only when nothing visible carries it
+(it leads the text or follows a space or control character) or past the eighth in a run, so text with
+its accents decomposed (NFD), Hebrew points and cantillation, and Indic and Tibetan stacks still pass
+(quad N1).
 """
 
 import asyncio
@@ -33,14 +35,35 @@ def _always(ch: str) -> str:
     return f"x{ch}y"
 
 
-# Combining marks with nothing visible to carry them, or stacked past two.
+# A Zalgo run: nine marks on one character, one past MAX_COMBINING_MARKS.
+ZALGO_9 = "\u0301\u0302\u0303\u0304\u0305\u0306\u0307\u0308\u0309"
+# Combining marks with nothing visible to carry them, or stacked past eight.
 STRAY_MARKS = {
     "leading-mn": "\u0301xy", "leading-me": "\u20ddxy", "after-space": "x \u0301y",
-    "stacked-3": "xa\u0301\u0302\u0303y", "stacked-enclosing": "xa\u0301\u0302\u20ddy",
+    "zalgo-9": f"xa{ZALGO_9}y", "zalgo-9-enclosing": f"xa{ZALGO_9[:8]}\u20ddy",
 }
-HIDDEN = {**{name: _always(ch) for name, ch in ALWAYS_INVISIBLE.items()}, **STRAY_MARKS}
-# Decomposed accents a user may type: one or two marks on a visible base.
-ACCENTED = {"nfd-e-acute": "Caf\u0065\u0301", "nfd-vietnamese": "Vi\u0065\u0323\u0302t", "nfc": "Café"}
+# VS15/VS16 anywhere but directly after a symbol or emoji (quad F8).
+STRAY_SELECTORS = {
+    "vs16-leading": "\ufe0fxy", "vs15-leading": "\ufe0exy", "vs16-after-letter": "xa\ufe0fy",
+    "vs16-after-digit": "x1\ufe0fy", "vs16-keycap": "x1\ufe0f\u20e3y", "vs16-after-space": "x \ufe0fy",
+    "vs16-stacked": "x\u2764\ufe0f\ufe0fy", "vs15-after-vs16": "x\u2764\ufe0f\ufe0ey",
+    "vs16-after-mark": "xa\u0301\ufe0fy",
+}
+HIDDEN = {**{name: _always(ch) for name, ch in ALWAYS_INVISIBLE.items()}, **STRAY_MARKS, **STRAY_SELECTORS}
+# Text a user may type: decomposed accents, and the scripts that stack several marks on one base
+# (quad N1); and VS15/VS16 picking a symbol's or emoji's presentation (quad F8).
+ACCENTED = {
+    "nfd-e-acute": "Caf\u0065\u0301", "nfd-vietnamese": "Vi\u0065\u0323\u0302t", "nfc": "Café",
+    "hebrew-cantillation": "בְּרֵאשִׁ֖ית", "devanagari": "क़ें", "tibetan": "བསྒྲུབས", "tibetan-hum": "ཧཱུྃ",
+    "eight-marks": f"xa{ZALGO_9[:8]}y",
+}
+PRESENTATION = {
+    "heart-vs16": "\u2764\ufe0f", "smile-vs15": "\u263a\ufe0e", "copyright-vs16": "\u00a9\ufe0f",
+    "check-vs16-in-text": "done \u2714\ufe0f ok", "skin-tone-vs16": "\U0001f44d\U0001f3fb\ufe0f",
+    "left-right-arrow-vs16": "\u2194\ufe0f", "double-bang-vs16": "\u203c\ufe0f", "info-vs16": "\u2139\ufe0f",
+    "wavy-dash-vs16": "\u3030\ufe0f",
+}
+ACCENTED.update(PRESENTATION)
 
 
 # ---- the rule ----
@@ -151,8 +174,15 @@ def test_server_named_uris_keep_their_accents(text):
     assert subs._clean_text(f"mock://{text}", 512) == f"mock://{text}"
 
 
-def test_stacked_marks_keep_the_first_two():
-    assert routes.strip_invisible("a\u0301\u0302\u0303b") == "a\u0301\u0302b"
+def test_stacked_marks_keep_the_first_eight():
+    assert routes.strip_invisible(f"a{ZALGO_9}b") == f"a{ZALGO_9[:8]}b"
+
+
+@pytest.mark.parametrize("text,kept", [
+    ("\u2764\ufe0f\ufe0f", "\u2764\ufe0f"), ("\ufe0f\u2764", "\u2764"), ("a\ufe0f\u2764\ufe0e", "a\u2764\ufe0e"),
+], ids=["stacked", "leading", "after-letter"])
+def test_server_named_uris_keep_only_a_selector_on_a_symbol(text, kept):
+    assert routes.strip_invisible(text) == kept
 
 
 def test_a_tool_call_with_a_hidden_uri_character_is_refused_before_asking(tmp_path, monkeypatch):
